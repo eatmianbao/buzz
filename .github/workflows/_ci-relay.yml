@@ -35,9 +35,11 @@ jobs:
   # The relay binaries and the two nextest archives compile independently, so
   # they build in parallel; consumers download every desktop-e2e-relay-*
   # artifact into target/ci as before.
+  # Every job here is pinned to 24.04: Playwright has no Chromium build for
+  # 26.04, and the relay binary must run on the image that built it.
   desktop-e2e-relay:
     name: Desktop E2E Relay (${{ matrix.artifact }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     if: inputs.lane == 'artifacts' && (github.event_name == 'push' || inputs.desktop || inputs.desktop_rust || inputs.rust)
     strategy:
@@ -150,7 +152,7 @@ jobs:
 
   postgres-tests:
     name: PostgreSQL Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     if: inputs.lane == 'postgres' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -228,7 +230,7 @@ jobs:
 
   desktop-e2e-integration-shard:
     name: Desktop E2E Integration (${{ matrix.shard }}/${{ strategy.job-total }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # A shard needs ~10m; Playwright install-deps is bounded by
     # ci-apt-retry.sh (~25m worst case), so a degraded mirror fails with its
     # own error instead of the job timeout.
@@ -408,7 +410,7 @@ jobs:
 
   desktop-e2e-integration:
     name: Desktop E2E Integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs: [desktop-e2e-integration-shard]
     if: always() && inputs.lane == 'required' && (github.event_name == 'push' || inputs.desktop || inputs.desktop_rust || inputs.rust)
@@ -425,7 +427,7 @@ jobs:
 
   backend-integration:
     name: Backend Integration (relay e2e)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -598,7 +600,7 @@ jobs:
 
   relay-e2e:
     name: Relay E2E
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -663,7 +665,7 @@ jobs:
     name: Results
     if: ${{ always() }}
     needs: [desktop-e2e-relay, postgres-tests, desktop-e2e-integration, backend-integration, relay-e2e]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     outputs:

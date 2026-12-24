@@ -127,7 +127,9 @@ jobs:
 
   desktop-smoke-e2e:
     name: Desktop Smoke E2E (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    # Pinned: Playwright has no Chromium build for the image ubuntu-latest can
+    # resolve to (26.04). Unpin once the pinned Playwright supports it.
+    runs-on: ubuntu-24.04
     # A smoke shard needs ~12m, and Chromium dependency setup is bounded by
     # ci-apt-retry.sh (~25m worst case). Leave time for the full suite
     # and its reports to finish.
