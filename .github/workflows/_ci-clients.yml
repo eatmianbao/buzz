@@ -61,7 +61,8 @@ jobs:
   # matrix result. Test shards split files, so each compiles only its own.
   mobile:
     name: Mobile (${{ matrix.name }})
-    runs-on: ubuntu-latest
+    # Pinned: 26.04 defaults to Java 25, which this Gradle version cannot run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.mobile)
     strategy:
