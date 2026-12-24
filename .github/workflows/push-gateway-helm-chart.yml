@@ -34,7 +34,7 @@ jobs:
       - run: deploy/charts/buzz-push-gateway/tests/render.sh
       - run: deploy/charts/buzz-push-gateway/tests/release-contract.sh
   publish:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.repository == 'block/buzz'
     needs: validate
     runs-on: ubuntu-latest
     permissions:
