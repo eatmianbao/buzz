@@ -27,7 +27,9 @@ jobs:
   auto-tag:
     permissions:
       contents: read
+    # Release tags are cut upstream only; a fork has no tagger app.
     if: >
+      github.repository == 'block/buzz' &&
       github.event.pull_request.merged == true &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
