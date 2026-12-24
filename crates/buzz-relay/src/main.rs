@@ -1,20 +1,20 @@
-use std::collections::{HashMap, HashSet};
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+use tracing_subscriber::{fmt, prelude::*};
 
-fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
-    EnvFilter::new(rust_log.unwrap_or("buzz_relay=info"))
+fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
+    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info,buzz_search=info"))
 }
-use uuid::Uuid;
 
 use buzz_audit::AuditService;
 use buzz_auth::AuthService;
-use buzz_core::CommunityId;
 use buzz_db::{
     partition::{PartitionAudit, PARTITION_MANAGER_MONTHS_AHEAD},
-    Db, DbConfig,
+    Db, DbConfig, Scope,
 };
 use buzz_pubsub::PubSubManager;
 use buzz_search::SearchService;
@@ -22,7 +22,9 @@ use buzz_search::SearchService;
 use buzz_relay::config::{Config, MAX_DRAIN_JITTER_MS};
 use buzz_relay::lifecycle::{BootTracker, LifecycleReason, StartupPhase};
 use buzz_relay::metrics as relay_metrics;
+use buzz_relay::process_env;
 use buzz_relay::router::{build_health_router, build_router};
+use buzz_relay::settings;
 use buzz_relay::startup_steps::{StartupStep, StepTimer};
 use buzz_relay::state::AppState;
 use buzz_relay::storage_sweep;
@@ -30,25 +32,26 @@ use buzz_relay::telemetry;
 use buzz_workflow::WorkflowEngine;
 use tokio_util::sync::CancellationToken;
 
-fn buzz_auto_migrate_enabled(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
-}
-
-async fn connect_audit_pool(config: &DbConfig) -> anyhow::Result<sqlx::PgPool> {
-    let audit_config = DbConfig {
-        read_database_url: None,
-        max_connections: 5,
-        min_connections: 1,
-        ..config.clone()
-    };
-    Db::connect_writer_pool(&audit_config)
-        .await
-        .map_err(Into::into)
+/// Publish the search outbox's depth and index lag every
+/// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
+/// point in the first interval so a fleet restart does not sample in step.
+/// Only while this relay holds the indexer lease (see `QueueGauges`): it
+/// samples for the fleet, over the indexer's pool, so other relays never
+/// connect to it.
+async fn sample_search_outbox(
+    outbox: buzz_db::search_outbox::SearchOutboxStore,
+    gauges: buzz_search::outbox_metrics::QueueGauges,
+) {
+    let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
+    tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if let Err(error) = gauges.sample(&outbox).await {
+            warn!(error_kind = %error.kind(), "search outbox sample failed");
+        }
+    }
 }
 
 fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<nostr::Keys> {
@@ -59,195 +62,6 @@ fn relay_keypair_from_config(relay_private_key: Option<&str>) -> anyhow::Result<
         )
     })?;
     nostr::Keys::parse(hex).map_err(|e| anyhow::anyhow!("invalid BUZZ_RELAY_PRIVATE_KEY: {e}"))
-}
-
-/// Controls how many per-community gauge series the usage poller emits.
-///
-/// Datadog cost is proportional to the number of unique time-series.  With ~25
-/// gauge label combinations per community, a relay hosting thousands of
-/// communities would incur five-figure monthly costs if every community always
-/// gets a full set of series.  This knob is the cost lever.
-///
-/// Fleet-wide totals are independent of this mode, but DB-backed families emit
-/// only when a proved reader is available. Their fixed-cardinality availability
-/// gauges distinguish a skipped collection from a real zero.
-///
-/// Set via `BUZZ_USAGE_METRICS_PER_COMMUNITY`:
-///   - `off` — suppress all per-community series; fleet totals only (default)
-///   - `all` — emit per-community series for every community (rollback only)
-///
-/// A `top:<k>` mode (per-community series for the k most-active communities)
-/// is planned as a fast-follow once the series-lifecycle (gauge idle-timeout
-/// and stable tie-breaking across pods) is fully designed.
-#[derive(Debug, Clone)]
-enum EmissionScope {
-    All,
-    Off,
-}
-
-impl EmissionScope {
-    fn from_env() -> Self {
-        let raw = std::env::var("BUZZ_USAGE_METRICS_PER_COMMUNITY")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        Self::parse(&raw)
-    }
-
-    fn parse(raw: &str) -> Self {
-        match raw {
-            "all" => EmissionScope::All,
-            "" | "off" => EmissionScope::Off,
-            other => {
-                warn!(
-                    value = other,
-                    "BUZZ_USAGE_METRICS_PER_COMMUNITY: unknown value — defaulting to off"
-                );
-                EmissionScope::Off
-            }
-        }
-    }
-
-    fn allows(&self, _community_id: &Uuid) -> bool {
-        matches!(self, Self::All)
-    }
-
-    fn includes_per_community(&self) -> bool {
-        matches!(self, Self::All)
-    }
-}
-
-const FLEET_STOCK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-const FLEET_ACTIVITY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-const FLEET_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-// Relay-side deadlines for one complete fleet collection: reader acquire,
-// replica proof, transaction begin, and the aggregate. The server-side
-// `statement_timeout` (5s stock, 15s activity) cannot fire when a reader
-// connection stops answering, so these bound the leader's poller tick. Each is
-// above its statement timeout so the server-side error still wins normally.
-const FLEET_STOCK_COLLECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-const FLEET_ACTIVITY_COLLECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
-// Keep each deadline above its statement timeout in `buzz_db::store::usage`
-// (5s stock, 15s activity) so a slow-but-healthy query reports the server-side
-// `query_error`, not `timeout`.
-const _: () = assert!(FLEET_STOCK_COLLECTION_DEADLINE.as_secs() > 5);
-const _: () = assert!(FLEET_ACTIVITY_COLLECTION_DEADLINE.as_secs() > 15);
-
-struct FleetUsageSchedule {
-    next_stock: std::time::Instant,
-    next_activity: std::time::Instant,
-    last_stock_success: Option<std::time::Instant>,
-    last_activity_success: Option<std::time::Instant>,
-    stock_snapshot: Option<buzz_db::usage::FleetStockSnapshot>,
-    activity_snapshot: Option<buzz_db::usage::FleetActiveUsersSnapshot>,
-    // Whether the most recent due refresh of each family succeeded. Cached
-    // snapshots outlive a failed refresh so their series stay scrape-visible,
-    // but availability reports only the latest outcome.
-    stock_refresh_ok: bool,
-    activity_refresh_ok: bool,
-    stock_interval: std::time::Duration,
-    activity_interval: std::time::Duration,
-    retry_interval: std::time::Duration,
-}
-
-impl FleetUsageSchedule {
-    fn new() -> Self {
-        Self::new_at(
-            std::time::Instant::now(),
-            FLEET_STOCK_INTERVAL,
-            FLEET_ACTIVITY_INTERVAL,
-            FLEET_RETRY_INTERVAL,
-        )
-    }
-
-    fn new_at(
-        now: std::time::Instant,
-        stock_interval: std::time::Duration,
-        activity_interval: std::time::Duration,
-        retry_interval: std::time::Duration,
-    ) -> Self {
-        Self {
-            next_stock: now,
-            next_activity: now,
-            last_stock_success: None,
-            last_activity_success: None,
-            stock_snapshot: None,
-            activity_snapshot: None,
-            stock_refresh_ok: false,
-            activity_refresh_ok: false,
-            stock_interval,
-            activity_interval,
-            retry_interval,
-        }
-    }
-
-    fn stock_due(&self, now: std::time::Instant) -> bool {
-        now >= self.next_stock
-    }
-
-    fn activity_due(&self, now: std::time::Instant) -> bool {
-        now >= self.next_activity
-    }
-
-    fn mark_stock_success(
-        &mut self,
-        now: std::time::Instant,
-        snapshot: buzz_db::usage::FleetStockSnapshot,
-    ) {
-        self.next_stock = now + self.stock_interval;
-        self.last_stock_success = Some(now);
-        self.stock_snapshot = Some(snapshot);
-        self.stock_refresh_ok = true;
-    }
-
-    fn mark_stock_failure(&mut self, now: std::time::Instant) {
-        self.next_stock = now + self.retry_interval;
-        self.stock_refresh_ok = false;
-    }
-
-    fn mark_activity_success(
-        &mut self,
-        now: std::time::Instant,
-        snapshot: buzz_db::usage::FleetActiveUsersSnapshot,
-    ) {
-        self.next_activity = now + self.activity_interval;
-        self.last_activity_success = Some(now);
-        self.activity_snapshot = Some(snapshot);
-        self.activity_refresh_ok = true;
-    }
-
-    fn mark_activity_failure(&mut self, now: std::time::Instant) {
-        self.next_activity = now + self.retry_interval;
-        self.activity_refresh_ok = false;
-    }
-
-    /// The `all` rollback collects both families together on every leader
-    /// tick and emits their values directly, so only health state is kept.
-    fn mark_legacy_success(&mut self, now: std::time::Instant) {
-        self.last_stock_success = Some(now);
-        self.last_activity_success = Some(now);
-        self.stock_refresh_ok = true;
-        self.activity_refresh_ok = true;
-    }
-
-    fn stock_available(&self) -> bool {
-        self.stock_refresh_ok
-    }
-
-    fn activity_available(&self) -> bool {
-        self.activity_refresh_ok
-    }
-
-    fn reset_after_demotion(&mut self, now: std::time::Instant) {
-        self.next_stock = now;
-        self.next_activity = now;
-        self.last_stock_success = None;
-        self.last_activity_success = None;
-        self.stock_snapshot = None;
-        self.activity_snapshot = None;
-        self.stock_refresh_ok = false;
-        self.activity_refresh_ok = false;
-    }
 }
 
 const USAGE_METRICS_LOCK_KEY: i64 = 0x4255_5A5A_4D45_5452;
@@ -424,18 +238,27 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             .with_filter(tracing_subscriber::filter::LevelFilter::OFF)
     });
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let rust_log = std::env::var("RUST_LOG").ok();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "read before logging starts, so before the settings snapshot"
+    )]
+    let otel_filter = std::env::var("BUZZ_OTEL_FILTER").ok();
     tracing_subscriber::registry()
         .with(
             fmt::layer()
                 .json()
                 .event_format(trace_context_lookup.json_formatter(otel_enabled))
-                .with_filter(log_env_filter(std::env::var("RUST_LOG").ok().as_deref())),
+                .with_filter(log_filter(rust_log.as_deref())),
         )
-        .with(otel_layer.map(|layer| {
-            layer.with_filter(telemetry::otel_env_filter(
-                std::env::var("BUZZ_OTEL_FILTER").ok().as_deref(),
-            ))
-        }))
+        .with(
+            otel_layer
+                .map(|layer| layer.with_filter(telemetry::otel_filter(otel_filter.as_deref()))),
+        )
         .with(trace_context_lookup_layer)
         .init();
 
@@ -456,8 +279,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     info!("Starting buzz-relay");
 
-    let (next_boot, config) = boot
-        .run_required(StartupPhase::ConfigLoad, Config::from_env, |_error| {
+    let (next_boot, (env, config)) = boot
+        .run_required(StartupPhase::ConfigLoad, load_config, |_error| {
             LifecycleReason::ConfigInvalid
         })
         .map_err(|error| {
@@ -487,11 +310,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         push_enabled = config.push_enabled,
         "Config loaded"
     );
+    info!(
+        mode = buzz_relay::nip_fi_config::mode_name(config.nip_fi.mode),
+        enforce_percent = config.nip_fi.enforce_percent,
+        "NIP-FI config loaded"
+    );
 
-    let usage_interval_secs = usage_metrics_interval_secs();
+    let usage_interval_secs = process_setting(&env, &settings::USAGE_METRICS_INTERVAL_SECS);
     let metrics_refresh_interval_secs =
         usage_interval_secs.max(config.partition_audit_interval.as_secs());
-    let usage_idle_timeout_secs = usage_metrics_idle_timeout_secs(metrics_refresh_interval_secs);
+    let usage_idle_timeout_secs = process_env::usage_metrics_idle_timeout_secs(
+        env.var(settings::USAGE_METRICS_IDLE_TIMEOUT_SECS.name)
+            .ok()
+            .as_deref(),
+        metrics_refresh_interval_secs,
+    );
     let dependency_sample_completion_republish_interval =
         buzz_relay::readiness::dependency_sample_completion_republish_interval(
             usage_idle_timeout_secs,
@@ -517,23 +350,48 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         "Prometheus metrics exporter started"
     );
 
+    // Before the database: a provider misconfiguration fails startup at once.
+    let feature_flags = Arc::new(
+        buzz_relay::settings::provider::FeatureFlags::from_snapshot(Arc::clone(&env)).await?,
+    );
+
+    let db_defaults = DbConfig::default();
     let db_config = DbConfig {
         push_enabled: config.push_enabled,
+        require_relay_membership: config.require_relay_membership,
+        pubkey_allowlist_enabled: config.pubkey_allowlist_enabled,
+        nip_fi_accept_shadow_disconnects: config.nip_fi.mode.enforces()
+            && config.nip_fi.accept_shadow_disconnects,
+        nip_fi_community_policy: config.nip_fi.community_policy(),
+        max_communities_per_owner: process_setting(&env, &settings::MAX_COMMUNITIES_PER_OWNER),
         database_url: config.database_url.clone(),
         read_database_url: config.read_database_url.clone(),
         replica_read_max_age_ms: config.replica_read_max_age_ms,
-        usage_metrics_replica_max_age_ms: config.usage_metrics_replica_max_age_ms,
+        replica_fence_probe_interval_ms: config.replica_fence_probe_interval_ms,
         max_connections: config.db_pool_size,
         read_max_connections: config.db_read_pool_size,
-        ..DbConfig::default()
+        primary_search_max_connections: config
+            .db_primary_search_pool_size
+            .unwrap_or(db_defaults.primary_search_max_connections),
+        read_min_connections: config.db_read_pool_min,
+        max_lifetime_secs: config
+            .db_max_lifetime_secs
+            .unwrap_or(db_defaults.max_lifetime_secs),
+        max_lifetime_jitter_secs: config
+            .db_max_lifetime_jitter_secs
+            .unwrap_or(db_defaults.max_lifetime_jitter_secs),
+        ..db_defaults
     }
-    .with_session_timeouts_from_env();
+    .with_session_timeouts(|name| env.var(name).ok());
     let step = StepTimer::start(StartupStep::DbConnect);
     let db = Db::new(&db_config).await.map_err(|e| {
         error!("Failed to connect to Postgres: {e}");
         anyhow::anyhow!("DB connection failed: {e}")
     })?;
     step.finish();
+    // Activity rows serve only `/buzz/v1`: while it is off, messages leave
+    // them alone and the writer takes no serving-pool connections.
+    buzz_db::activity::set_writer_enabled(config.buzz_v1_enabled);
     if db.has_read_pool() {
         info!("Postgres connected (writer + lazy read replica pool)");
         // Reader-down at boot must not crash or block the relay; this warn-only
@@ -545,8 +403,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Postgres connected");
     }
 
-    let auto_migrate =
-        buzz_auto_migrate_enabled(std::env::var("BUZZ_AUTO_MIGRATE").ok().as_deref());
+    let auto_migrate = process_setting(&env, &settings::AUTO_MIGRATE);
     if auto_migrate {
         let step = StepTimer::start(StartupStep::DbMigrate);
         db.migrate().await.map_err(|e| {
@@ -583,26 +440,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     info!("Community deletion serving fences verified");
     step.finish();
 
-    // Freshness fence probe: cursor pages route to the replica only for
-    // history the probe has verified as fully replayed. Deliberately AFTER
-    // the migration decision: spawn_fence_probe first verifies the
-    // commit-time floor guard (catalog shape + observed behavior through the
-    // armed pool) against the live schema, so a relay running with
-    // BUZZ_AUTO_MIGRATE off and migration 0021 unapplied can never open the
-    // fence over an unenforced floor. Verification failure is loud but
-    // non-fatal: the fence stays closed and every cursor page routes to the
-    // writer.
-    let mut step = StepTimer::start(StartupStep::ReplicaFenceProbe);
-    match db.spawn_fence_probe().await {
-        Ok(true) => info!("Replica fence probe started (floor guard verified)"),
-        Ok(false) => {}
-        Err(e) => {
-            step.degrade();
-            error!(
-                "Replica fence disabled — floor guard verification failed: {e}. \
-                 All cursor reads stay on the writer."
-            );
-        }
+    // The ordered heartbeat probe opens replica routing only after a
+    // successful sample. Errors keep cursor reads on the writer.
+    let step = StepTimer::start(StartupStep::ReplicaFenceProbe);
+    if db.spawn_fence_probe() {
+        info!("Replica fence probe started");
     }
     step.finish();
 
@@ -699,7 +541,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let mut startup_membership_list = None;
     if let Some(tenant) = &deployment_community {
         match db
-            .backfill_from_allowlist(tenant.community(), &relay_keypair)
+            .backfill_from_allowlist(Scope::Home(tenant.community()), &relay_keypair)
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -731,7 +573,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         (&deployment_community, config.relay_owner_pubkey.as_ref())
     {
         match db
-            .bootstrap_owner(tenant.community(), owner_pubkey, &relay_keypair)
+            .bootstrap_owner(
+                Scope::Home(tenant.community()),
+                owner_pubkey,
+                &relay_keypair,
+            )
             .await
             .map(|write| {
                 if write.snapshot.is_some() {
@@ -760,33 +606,29 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    let (audit, audit_metrics_pool) = if config.audit_enabled {
+    let (audit, audit_metrics_log) = if config.audit_enabled {
         let step = StepTimer::start(StartupStep::AuditConnect);
-        let audit_pool = connect_audit_pool(&db_config)
+        let audit_log = buzz_db::AuditLog::connect(&db_config)
             .await
             .map_err(|e| anyhow::anyhow!("Audit DB connection failed: {e}"))?;
         step.finish();
         info!("Audit service ready");
-        let metrics_pool = audit_pool.clone();
-        (Some(AuditService::new(audit_pool)), Some(metrics_pool))
+        let metrics_log = audit_log.clone();
+        (Some(AuditService::new(audit_log)), Some(metrics_log))
     } else {
         info!("Audit logging disabled by BUZZ_AUDIT_ENABLED");
         (None, None)
     };
 
     let step = StepTimer::start(StartupStep::RedisConnect);
-    let redis_pool = {
-        let mut cfg = deadpool_redis::Config::from_url(&config.redis_url);
-        cfg.pool = Some(deadpool_redis::PoolConfig::new(config.redis_pool_size));
-        cfg.create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .map_err(|e| anyhow::anyhow!("Redis pool creation failed: {e}"))?
-    };
+    // One-time bootstrap gate, deliberately before AppState and therefore before
+    // the health listener binds. Post-start Redis failures are dependency
+    // failures and must never move readiness; never having connected at all is
+    // a broken deployment, not a blip.
+    buzz_relay::state::verify_redis_command_path(&config.redis_url).await?;
+    let redis_pool = buzz_pubsub::redis_connection(&config.redis_url)
+        .map_err(|e| anyhow::anyhow!("Redis connection setup failed: {e}"))?;
     let redis_health_pool = redis_pool.clone(); // cheap Arc clone — shared with AppState
-                                                // One-time bootstrap gate, deliberately before AppState and therefore before
-                                                // the health listener binds. Post-start Redis failures are dependency
-                                                // failures and must never move readiness; never having connected at all is
-                                                // a broken deployment, not a blip.
-    buzz_relay::state::verify_redis_command_path(&redis_health_pool).await?;
     info!("Redis command path connected");
     let pubsub = Arc::new(
         PubSubManager::new(&config.redis_url, redis_pool)
@@ -819,41 +661,94 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // command; every pod merges the deny entry and closes matching sessions.
     // Subscribe before the Redis subscriber starts so messages buffer (up to the
     // channel capacity) instead of being dropped until the consumer below runs.
-    let mut nip_fi_disconnect_rx = pubsub.subscribe_nip_fi_disconnect();
+    let nip_fi_disconnect_rx = pubsub.subscribe_nip_fi_disconnect();
+    let nip_fi_subscription = pubsub.watch_nip_fi_subscription();
     let pubsub_for_nip_fi = Arc::clone(&pubsub);
-    let nip_fi_channels =
-        buzz_relay::api::nip_fi::disconnect_subscribe_channels(config.nip_fi.mode);
+    let nip_fi_channels = buzz_relay::api::nip_fi::disconnect_subscribe_channels(
+        config.nip_fi.mode,
+        config.nip_fi.accept_shadow_disconnects,
+    );
     tokio::spawn(async move {
         pubsub_for_nip_fi
             .run_nip_fi_disconnect_subscriber(nip_fi_channels)
             .await
     });
 
-    let auth = AuthService::new(config.auth.clone());
+    let auth = AuthService::new();
 
     // Postgres FTS: the searchable row IS the persisted event row (its
     // `tsvector` column is populated by the `insert_event` write), so there is
     // no external collection to provision — the search service just queries the
-    // same Postgres over its own pool. Search is lag-tolerant, so it prefers
-    // the read replica when one is configured.
-    let search_db_url = config
-        .read_database_url
-        .as_deref()
-        .unwrap_or(&config.database_url);
-    let step = StepTimer::start(StartupStep::SearchConnect);
-    let search_pool = sqlx::postgres::PgPoolOptions::new()
-        .connect(search_db_url)
-        .await
-        .map_err(|e| anyhow::anyhow!("Search DB connection failed: {e}"))?;
-    step.finish();
-    let search_metrics_pool = search_pool.clone();
-    let search = SearchService::new(search_pool);
+    // same Postgres over its own pool (see `buzz_db::SearchStore::connect`).
+    let search_store = buzz_db::SearchStore::connect(&db_config)
+        .map_err(|e| anyhow::anyhow!("Search DB URL is invalid: {e}"))?;
+    let search_metrics_store = search_store.clone();
+
+    // With an OpenSearch address, admission queues searchable events in the
+    // search outbox, the indexer (spawned below) drains it, and the
+    // `buzz.relay.search.backend` flag chooses for the whole relay whether searches use
+    // Postgres, shadow OpenSearch, or OpenSearch. Without one, Postgres
+    // serves every search and the flag is never read.
+    let search_index = match &config.opensearch {
+        Some(opensearch) => {
+            let index = buzz_search::opensearch::SearchIndex::new(opensearch)
+                .map_err(|e| anyhow::anyhow!("OpenSearch client: {}", e.kind()))?;
+            db.enable_search_outbox()
+                .await
+                .map_err(|e| anyhow::anyhow!("search outbox: {e}"))?;
+            info!(url = %opensearch.url, "search outbox enabled");
+            // Exiting here halts a rolling update on its first new pod while
+            // the old pods keep serving the active index.
+            buzz_search::target::check_active_mapping_at_startup(&db.search_index_store())
+                .await
+                .map_err(|e| {
+                    error!("Search index startup check failed: {e}");
+                    anyhow::anyhow!("search index startup check: {e}")
+                })?;
+            Some(index)
+        }
+        None => None,
+    };
+    let search = match &search_index {
+        Some(index) => SearchService::with_opensearch_switch(
+            search_store,
+            index.clone(),
+            search_backend_getter(&feature_flags),
+        )
+        // The registry is read from the primary: deleting a replaced index
+        // waits out the search cache, not a replica's lag.
+        .with_index_registry(db.search_index_store()),
+        None => SearchService::new(search_store),
+    };
     info!(
         replica = config.read_database_url.is_some(),
-        "Search service ready (Postgres FTS)"
+        opensearch = search_index.is_some(),
+        "Search service ready"
     );
+    // The indexer's claim transactions stay open across each bulk request,
+    // so they get a writer pool of their own; it connects only on the relay
+    // that holds the indexer lease. It is sized from the startup worker
+    // count, which the indexer's flags can lower but never raise.
+    let search_indexer = match search_index {
+        Some(index) => {
+            let pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
+                .with_pool(&pool)
+                .with_batch_size(config.search_indexer_batch_size)
+                .with_flags(search_indexer_flags_getter(&feature_flags));
+            Some((indexer, pool))
+        }
+        None => None,
+    };
+    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool)| pool.clone());
 
-    let workflow_config = buzz_workflow::WorkflowConfig::default();
+    let workflow_config = buzz_workflow::WorkflowConfig {
+        agent_mentions: config.workflow_agent_mentions,
+        allow_http_webhooks: config.workflow_allow_http_webhooks,
+        ..Default::default()
+    };
     let workflow_engine = Arc::new(WorkflowEngine::new(db.clone(), workflow_config));
 
     config
@@ -876,6 +771,37 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         relay_keypair,
         media_storage,
     );
+    app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "nip-fi-conformance-breakpoint")]
+    if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
+        let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                buzz_relay::conformance::SyntheticFault::parse(&raw)
+                    .map_err(|e| anyhow::anyhow!(e))?,
+            ),
+            _ => None,
+        };
+        let (enabled_communities, grant_rows) = app_state
+            .db
+            .nip_fi_virtual_state_counts()
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("NIP-FI conformance breakpoint startup check failed: {e}")
+            })?;
+        if enabled_communities > 0 || grant_rows > 0 {
+            return Err(anyhow::anyhow!(
+                "NIP-FI conformance breakpoint requires a closed empty-allowlist start: found {enabled_communities} enabled community(ies) and {grant_rows} virtual grant row(s); missing prior history would misreport legitimate grants as model violations"
+            ));
+        }
+        app_state.fi_tracer = Arc::new(buzz_relay::conformance::BreakpointFiTracer::halting(
+            synthetic_fault,
+        ));
+        tracing::warn!(
+            exit_code = buzz_relay::conformance::NIP_FI_BREAKPOINT_EXIT_CODE,
+            synthetic_fault = ?synthetic_fault,
+            "NIP-FI conformance breakpoint armed: model invariant violations will halt the relay"
+        );
+    }
     // NIP-FI S4: construct deny map + command verifier from startup config,
     // before Arc::new so we can mutate app_state directly. The installer does
     // no JWKS I/O; the warm + refresh block below is the single key lifecycle
@@ -892,7 +818,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 &nip_fi.command_configs,
             )
             .map_err(|e| anyhow::anyhow!("NIP-FI startup failed: {e}"))?;
-        } else if nip_fi.mode.evaluates() {
+            // Closed until the consumer below restores it from Redis.
+            if let Some(deny_map) = app_state.nip_fi_deny_map.as_deref() {
+                deny_map.begin_restore();
+            }
+        } else if nip_fi.mode.evaluates() && !nip_fi.is_virtual_only() {
             return Err(anyhow::anyhow!(
                 "NIP-FI: failed to construct JWKS key source \
                  (empty or duplicate issuer config)"
@@ -929,7 +859,39 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("NIP-FI: binding snapshot loaded");
         app_state.nip_fi_resolver = Some(resolver);
     }
+    metrics::gauge!("buzz_nip_fi_required_admission_ready").set(
+        if app_state.nip_fi_required_admission_ready() {
+            1.0
+        } else {
+            0.0
+        },
+    );
+    // Data backfill definitions (docs/data-backfills.md), shared by the
+    // worker and the operator API. A duplicate stable ID fails startup.
+    app_state.backfills = Arc::new(
+        buzz_relay::backfill::registrations(process_setting(&env, &settings::EXAMPLE_BACKFILL))
+            .and_then(|registrations| {
+                buzz_relay::backfill::Catalog::new(
+                    registrations,
+                    process_setting(&env, &settings::AUTOMATIC_BACKFILLS),
+                )
+            })
+            .map_err(|e| {
+                error!("Backfill startup failed: {e:#}");
+                anyhow::anyhow!("Backfill startup failed: {e:#}")
+            })?,
+    );
     let state = Arc::new(app_state);
+    // Concurrency caps follow their flags from the first request: apply them
+    // once before serving, then keep re-reading them.
+    let concurrency_gates = buzz_relay::concurrency_limits::relay_gates(&state);
+    buzz_relay::concurrency_limits::apply(&feature_flags, &concurrency_gates);
+    let concurrency_limits_cancel = CancellationToken::new();
+    tokio::spawn(buzz_relay::concurrency_limits::run(
+        Arc::clone(&feature_flags),
+        concurrency_gates,
+        concurrency_limits_cancel.clone(),
+    ));
     if let Some(tenant) = &deployment_community {
         buzz_relay::handlers::side_effects::fan_out_nip43_membership_list(
             tenant,
@@ -1042,53 +1004,15 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         None
     };
 
-    // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
-    // kill switch is off — nothing is bound, published, or spawned, so the
-    // relay behaves byte-identically to a build without the mesh. When
-    // enabled, a misconfigured mesh is fatal here (bind/Redis failure): an
-    // operator who asked for the mesh gets it or gets told why not.
-    let step = StepTimer::start(StartupStep::MeshBoot);
-    if let Some(handle) = buzz_relay::mesh_boot::boot_mesh(
-        &state.config,
-        state.redis_pool.clone(),
-        state.db.clone(),
-        &state.relay_keypair,
-        Arc::clone(&state.shutting_down),
-    )
-    .await?
-    {
-        let runtime_id = handle.local_runtime_id;
-        // Register the per-profile inbound consumers (huddle datagram fan-in,
-        // HuddleControl accept loop, reliable-stream accept + optional
-        // BUZZ_MESH_DEMO_ECHO) before peers can route traffic here.
-        handle.wire_consumers(
-            Arc::clone(&state.audio_rooms),
-            state.config.mesh_demo_echo,
-            Arc::clone(&state.shutting_down),
-        );
-        if state.mesh.set(handle).is_err() {
-            unreachable!("mesh handle is set exactly once, right here");
-        }
-        info!(runtime_id = %runtime_id, "Inter-relay mesh started");
-    }
-    step.finish();
-
     // Git-on-object-storage: admit the configured S3/MinIO backend against the
     // linearizable conditional-write axiom (A3) before serving git traffic.
     // Failure is fatal: a backend that cannot satisfy pointer CAS invalidates
     // the manifest-pointer protocol. This is a deployment gate, not a proof.
-    if std::env::var("BUZZ_GIT_CONFORMANCE_PROBE")
-        .map(|v| v != "false")
-        .unwrap_or(true)
-    {
-        let race_width = std::env::var("BUZZ_GIT_PROBE_WRITERS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32);
-        let race_rounds = std::env::var("BUZZ_GIT_PROBE_ROUNDS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+    // It runs before the mesh boots so a pod that fails it never publishes a
+    // mesh ready record for peers to dial.
+    if process_setting(&env, &settings::GIT_CONFORMANCE_PROBE) {
+        let race_width = process_setting(&env, &settings::GIT_PROBE_WRITERS);
+        let race_rounds = process_setting(&env, &settings::GIT_PROBE_ROUNDS);
         let cfg = buzz_relay::api::git::store::ProbeConfig {
             race_width,
             race_rounds,
@@ -1113,24 +1037,40 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         );
     }
 
-    let step = StepTimer::start(StartupStep::ChannelRosterFence);
-    match state.db.verify_channel_roster_fence().await {
-        Ok(()) => {
-            info!("Channel roster fence verified");
+    // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
+    // kill switch is off — nothing is bound, published, or spawned, so the
+    // relay behaves byte-identically to a build without the mesh. When
+    // enabled, a misconfigured mesh is fatal here (bind/Redis failure): an
+    // operator who asked for the mesh gets it or gets told why not.
+    let step = StepTimer::start(StartupStep::MeshBoot);
+    if let Some(handle) = buzz_relay::mesh_boot::boot_mesh(
+        &state.config,
+        &env,
+        state.redis_pool.clone(),
+        state.db.clone(),
+        &state.relay_keypair,
+        Arc::clone(&state.shutting_down),
+    )
+    .await?
+    {
+        let runtime_id = handle.local_runtime_id;
+        // Register the per-profile inbound consumers (huddle datagram fan-in,
+        // HuddleControl accept loop, reliable-stream accept + optional
+        // BUZZ_MESH_DEMO_ECHO) before peers can route traffic here.
+        handle.wire_consumers(
+            Arc::clone(&state.audio_rooms),
+            state.config.mesh_demo_echo,
+            Arc::clone(&state.shutting_down),
+        );
+        if state.mesh.set(handle).is_err() {
+            unreachable!("mesh handle is set exactly once, right here");
         }
-        Err(error) => {
-            error!(%error, "Channel roster fence validation failed");
-            return Err(anyhow::anyhow!(
-                "Channel roster fence is unsafe; apply or repair migration 0032 before starting this relay: {error}"
-            ));
-        }
+        info!(runtime_id = %runtime_id, "Inter-relay mesh started");
     }
     step.finish();
 
     // Repair legacy NIP-29 channel rosters that were persisted while the
-    // canonical member query still truncated at 1,000 rows. Validation above
-    // makes migration 0032 a code/schema compatibility gate before the new
-    // replacement protocol or listener can serve traffic.
+    // canonical member query still truncated at 1,000 rows.
     let mut step = StepTimer::start(StartupStep::LargeRosterReconcile);
     match buzz_relay::handlers::side_effects::reconcile_large_channel_member_snapshots(&state).await
     {
@@ -1153,11 +1093,38 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
-    // Emit kind:39000/39002 discovery events for channels that exist in the DB
-    // but don't have corresponding events (e.g. seeded via direct SQL inserts).
-    // Only runs when BUZZ_RECONCILE_CHANNELS=true (dev/CI environments).
-    // Production relays create channels through the event pipeline and don't need this.
-    if std::env::var("BUZZ_RECONCILE_CHANNELS").is_ok() {
+    // Republish discovery events (kinds 39000–39002) that a failed
+    // post-commit emission left missing, for channels created in the last
+    // BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS (default 72; 0 turns it off). It
+    // runs in the background so startup does not wait on it; replicas that
+    // race on one channel are fenced by its replacement locks.
+    let discovery_lookback_hours =
+        process_setting(&env, &settings::DISCOVERY_REPAIR_LOOKBACK_HOURS);
+    info!(
+        lookback_hours = discovery_lookback_hours,
+        enabled = discovery_lookback_hours > 0,
+        "missing channel discovery startup repair configured"
+    );
+    if discovery_lookback_hours > 0 {
+        let repair_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let result =
+                buzz_relay::handlers::discovery_repair::reconcile_missing_channel_discovery(
+                    &repair_state,
+                    buzz_relay::handlers::discovery_repair::lookback(discovery_lookback_hours),
+                )
+                .await;
+            log_discovery_repair_result(discovery_lookback_hours, result);
+        });
+    } else {
+        log_discovery_repair_result(discovery_lookback_hours, Ok(Default::default()));
+    }
+
+    // Republish discovery events (kinds 39000–39002) for every channel in the
+    // deployment's community that lacks any of them (e.g. seeded via direct
+    // SQL inserts). Only runs when BUZZ_RECONCILE_CHANNELS is set (dev/CI);
+    // production relays use the lookback sweep above.
+    if process_setting(&env, &settings::RECONCILE_CHANNELS) {
         let reconcile_state = Arc::clone(&state);
         tokio::spawn(async move {
             // Resolve the deployment's community from the configured relay URL
@@ -1217,10 +1184,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // together with the workflow engine in a future multi-pod coordination pass.
     {
         let reaper_state = Arc::clone(&state);
-        let reaper_interval_secs: u64 = std::env::var("BUZZ_REAPER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(60);
+        let reaper_interval_secs = process_setting(&env, &settings::REAPER_INTERVAL_SECS);
         tokio::spawn(async move {
             info!(
                 interval_secs = reaper_interval_secs,
@@ -1229,7 +1193,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(reaper_interval_secs)).await;
 
-                let expired = match reaper_state.db.reap_expired_ephemeral_channels().await {
+                let expired = match reaper_state
+                    .db
+                    .reap_expired_ephemeral_channels(Scope::Fleet)
+                    .await
+                {
                     Ok(ids) => ids,
                     Err(e) => {
                         error!("Ephemeral reaper tick failed: {e}");
@@ -1324,16 +1292,55 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     info!("operator-listener registration cleanup started");
 
-    // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
-    // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
-    // run the worker concurrently without double-delivery.
-    {
-        let outbox_state = Arc::clone(&state);
-        tokio::spawn(
-            async move { buzz_relay::handlers::admin_outbox_worker::run(outbox_state).await },
-        );
-        info!("Admin outbox delivery worker started");
+    if let Some(url) = state.config.storage_usage_delivery_url.clone() {
+        tokio::spawn(buzz_relay::storage_usage_delivery::run_delivery_worker(
+            Arc::clone(&state),
+            url,
+        ));
+        info!("storage-usage delivery worker started");
     }
+
+    if let Some((indexer, pool)) = search_indexer {
+        let gauges = indexer.queue_gauges();
+        tokio::spawn(indexer.run());
+        info!("search indexer started");
+        tokio::spawn(sample_search_outbox(pool.search_outbox_store(), gauges));
+    }
+
+    // Outbox workers share one stop signal and one drain deadline: shutdown
+    // cancels `outbox_shutdown` however `serve` ends, then joins every handle
+    // in `outbox_workers` by one deadline. A worker added later pushes its
+    // handle here and is stopped and joined with the rest.
+    let outbox_shutdown = CancellationToken::new();
+    let mut outbox_workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+
+    // Admin delivery worker: drives the generic outbox items that finalizing an
+    // enforcement queues (tombstones and notices). Items are leased in the
+    // database, so any number of pods may run it. Delivery is at least once:
+    // a delivery stores each event once (the same id on every retry), but a
+    // worker that stores and publishes and then loses its finish write is
+    // retried, and the retry publishes again, so live fan-out and DM dispatch
+    // are retryable and clients dedupe by event id. On shutdown the items it
+    // has not started are released without spending an attempt.
+    outbox_workers.push((
+        "admin outbox worker",
+        tokio::spawn(
+            buzz_relay::handlers::admin_outbox_worker::worker(&state).run(outbox_shutdown.clone()),
+        ),
+    ));
+    info!("Admin outbox delivery worker started");
+
+    // Relays that predate the generic outbox queued deliveries in
+    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
+    // what is left there until a later release drops the table.
+    outbox_workers.push((
+        "legacy admin outbox drain",
+        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+        )),
+    ));
+    info!("Legacy admin outbox drain started");
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1348,157 +1355,114 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("Admin action recovery worker started");
     }
 
-    // NIP-ER reminder scheduler — polls for due reminders and publishes them
-    // to Redis pub/sub for cross-pod fan-out. Each pod's existing
-    // subscribe_local consumer picks them up and applies the author-only gate.
-    // Mirrors the channel reaper pattern. Cross-pod dedup via `delivered_at`
-    // column: only the pod that wins the atomic claim publishes.
+    // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
+    // and the worker is the only code that claims and publishes a reminder. The
+    // scan below queues an item for the pending reminders stored before relays
+    // queued them, which it finds with a cursor so rows that stay undelivered
+    // cannot fill every batch. It stays until those are backfilled.
+    let scheduler_interval_secs =
+        process_setting(&env, &settings::REMINDER_SCHEDULER_INTERVAL_SECS);
+    let scheduler_batch_limit = process_setting(&env, &settings::REMINDER_SCHEDULER_BATCH_LIMIT);
+    outbox_workers.push((
+        "reminder worker",
+        tokio::spawn(buzz_relay::handlers::reminder_delivery::run_worker(
+            Arc::clone(&state),
+            outbox_shutdown.clone(),
+            scheduler_batch_limit,
+            scheduler_interval_secs,
+        )),
+    ));
     {
         let scheduler_state = Arc::clone(&state);
-        let scheduler_interval_secs: u64 = std::env::var("SPROUT_REMINDER_SCHEDULER_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(10);
-        let scheduler_batch_limit: i64 = std::env::var("SPROUT_REMINDER_SCHEDULER_BATCH_LIMIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        tokio::spawn(async move {
-            info!(
-                interval_secs = scheduler_interval_secs,
-                batch_limit = scheduler_batch_limit,
-                "NIP-ER reminder scheduler started"
-            );
-            // The scheduler is a background sweep with no inbound connection,
-            // so it cannot use a request Host header as tenant provenance. Each
-            // DueReminder row carries `(community_id, host)` from the DB row's
-            // community join (mirroring the ephemeral-channel reaper); publish
-            // each reminder to that row's community-global topic.
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(scheduler_interval_secs)).await;
-
-                let now_secs = chrono::Utc::now().timestamp();
-                let due = match scheduler_state
-                    .db
-                    .query_due_reminders(now_secs, scheduler_batch_limit)
+        let scheduler_shutdown = outbox_shutdown.clone();
+        outbox_workers.push((
+            "reminder scan",
+            tokio::spawn(async move {
+                info!(
+                    interval_secs = scheduler_interval_secs,
+                    batch_limit = scheduler_batch_limit,
+                    "NIP-ER reminder scan started"
+                );
+                let mut cursor = None;
+                loop {
+                    tokio::select! {
+                        () = scheduler_shutdown.cancelled() => break,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(
+                            scheduler_interval_secs,
+                        )) => {}
+                    }
+                    match buzz_relay::handlers::reminder_delivery::scan_pass(
+                        &scheduler_state,
+                        chrono::Utc::now().timestamp(),
+                        scheduler_batch_limit,
+                        cursor.as_ref(),
+                    )
                     .await
-                {
-                    Ok(reminders) => reminders,
-                    Err(e) => {
-                        error!("Reminder scheduler tick failed: {e}");
-                        continue;
-                    }
-                };
-
-                if due.is_empty() {
-                    continue;
-                }
-
-                info!(count = due.len(), "Reminder scheduler: due reminders found");
-
-                for reminder in due {
-                    // Claim before side effect (§5c: claim-before-publish). A
-                    // unique per-attempt stamp lets a failed publish roll back
-                    // exactly this pod's claim via compare-and-clear, without a
-                    // racing pod's later claim being clobbered. `delivered_at`
-                    // is only ever read as a NULL/non-NULL sentinel (the
-                    // due-reminder query guard and the partial index), never as
-                    // a wall-clock value, so an opaque stamp is safe to store.
-                    let reminder_tenant = buzz_core::tenant::TenantContext::resolved(
-                        reminder.community_id,
-                        reminder.host.clone(),
-                    );
-                    let delivery_stamp = chrono::Utc::now()
-                        .timestamp_nanos_opt()
-                        .unwrap_or_else(|| chrono::Utc::now().timestamp())
-                        ^ rand::random::<i64>();
-
-                    match scheduler_state
-                        .db
-                        .claim_due_reminder_with_stamp(
-                            reminder.community_id,
-                            &reminder.id,
-                            reminder.created_at,
-                            delivery_stamp,
-                        )
-                        .await
                     {
-                        Ok(true) => {}         // We won the claim — proceed to publish.
-                        Ok(false) => continue, // Another pod claimed it; no side effect here.
-                        Err(e) => {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: claim failed, skipping publish: {e}"
-                            );
-                            continue;
-                        }
-                    }
-
-                    // Publish the single side effect. On failure, release our
-                    // claim so the next tick (this pod or another) can retry —
-                    // the stamp guard ensures we only clear our own claim.
-                    if let Err(e) = scheduler_state
-                        .pubsub
-                        .publish_event(
-                            &reminder_tenant,
-                            buzz_pubsub::EventTopic::Global,
-                            &reminder_to_event(&reminder),
-                        )
-                        .await
-                    {
-                        error!(
-                            event_id = hex::encode(&reminder.id),
-                            "Reminder scheduler: Redis publish failed after claim, releasing: {e}"
-                        );
-                        if let Err(release_err) = scheduler_state
-                            .db
-                            .release_due_reminder(
-                                reminder.community_id,
-                                &reminder.id,
-                                reminder.created_at,
-                                delivery_stamp,
-                            )
-                            .await
-                        {
-                            warn!(
-                                event_id = hex::encode(&reminder.id),
-                                "Reminder scheduler: release after failed publish errored \
-                                 (reminder stays claimed, will not retry): {release_err}"
-                            );
-                        }
+                        Ok(next) => cursor = next,
+                        Err(e) => error!("Reminder scan pass failed: {e}"),
                     }
                 }
-            }
-        });
+            }),
+        ));
     }
 
-    // Multi-node fan-out consumer: receive events from Redis pub/sub
-    // (published by other relay instances) and fan out to local WS subscribers.
-    {
-        let state_for_sub = Arc::clone(&state);
-        let mut rx = state_for_sub.pubsub.subscribe_local();
+    // NIP-SL: release due schedules and publish cancellation statuses only when
+    // this process meets Send Later's process-level prerequisites (configured
+    // NIP-11 self key). When NIP-FI evaluates, also keep a per-process
+    // storage-clock calibration anchor refreshed every 60 s so session
+    // admission times stay frozen (<= 70 ms bias) as sessions age.
+    if state.config.nip_fi.mode.evaluates() {
+        state.refresh_storage_clock_anchor().await;
+        let cal_state = Arc::clone(&state);
         tokio::spawn(async move {
+            let cancel = cal_state.scheduled_release_cancel.clone();
             loop {
-                match rx.recv().await {
-                    Ok(channel_event) => {
-                        buzz_relay::handlers::event::fan_out_pubsub_event(
-                            &state_for_sub,
-                            channel_event,
-                        )
-                        .await;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        metrics::counter!("buzz_multinode_fanout_lag_total").increment(n);
-                        tracing::warn!("Multi-node fan-out lagged by {n} messages");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::error!("Multi-node fan-out broadcast channel closed");
-                        break;
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                        cal_state.refresh_storage_clock_anchor().await;
                     }
                 }
             }
         });
     }
+    let scheduled_release_worker =
+        if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
+            Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(
+                Arc::clone(&state),
+            )))
+        } else {
+            info!("NIP-SL scheduled release loop not started (missing relay_private_key or NIP-FI deferred actions disabled)");
+            None
+        };
+
+    // The per-user mentions index: applies the outbox items event writers
+    // queue. Off until `BUZZ_USER_MENTIONS_INDEX` is set, because this worker
+    // is the only writer of the table. When on, every pod runs it; a claim
+    // leases an item to one worker. The worker task activates the index first
+    // (a durable marker that makes every process queue items) and stays idle
+    // until that commits; serving never waits for it.
+    if state.config.user_mentions_index {
+        outbox_workers.push((
+            "user mentions worker",
+            buzz_relay::user_mentions_index::spawn(&state.db, outbox_shutdown.clone()).await,
+        ));
+    } else {
+        info!("User mentions index worker not started (BUZZ_USER_MENTIONS_INDEX is off)");
+    }
+
+    // NIP-AR Sync: a possible loss on the Redis link resyncs every sync.
+    tokio::spawn(buzz_relay::handlers::artifact_sync::watch_link(Arc::clone(
+        &state,
+    )));
+
+    // Multi-node fan-out: deliver events other relay instances published to
+    // Redis to local WS subscribers (see `handlers::multinode_fanout`).
+    buzz_relay::handlers::multinode_fanout::spawn(
+        Arc::clone(&state),
+        state.pubsub.subscribe_local(),
+    );
 
     // Cross-pod cache-invalidation consumer: receive cache-key drops from Redis
     // pub/sub (published by other relay instances when membership/visibility
@@ -1536,11 +1500,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // so missed archive commands still converge without a global DB scan.
     {
         let lifecycle_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_COMMUNITY_REVALIDATE_INTERVAL_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(30)
-            .clamp(1, 300);
+        let interval_secs = process_setting(&env, &settings::COMMUNITY_REVALIDATE_INTERVAL_SECS);
         let cancel = lifecycle_state.community_revalidator_cancel.clone();
         tokio::spawn(run_community_revalidator(
             lifecycle_state,
@@ -1570,59 +1530,69 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         tokio::spawn(Arc::clone(&state).run_conn_control_consumer(rx));
     }
 
-    // Cross-pod NIP-FI disconnect consumer: receive deny entries from remote
-    // pods, merge them into the local deny map (same max(until) rule), and
-    // close any matching sessions.  Every pod subscribes; the publishing pod
-    // also receives its own message and applies it — this is idempotent because
-    // the deny entry was already inserted locally before the publish.
-    //
-    // The consumer delegates to `apply_nip_fi_disconnect` which owns all
-    // validation, merge, and session-close logic.  This keeps the loop body
-    // minimal and makes the exact production path testable end-to-end.
+    // NIP-FI deny restoration + cross-pod consumer.  One task owns both: it
+    // keeps admission closed until the deny map is restored from Postgres for
+    // the current subscription, applies remote deny entries (same max(until)
+    // rule, closing matching sessions), and restores again after any lost
+    // subscription or lag.  See `run_nip_fi_disconnect_consumer`.
     {
-        let state_for_nip_fi = Arc::clone(&state);
-        let nip_fi_mode = state.config.nip_fi.mode;
-        tokio::spawn(async move {
-            loop {
-                match nip_fi_disconnect_rx.recv().await {
-                    Ok(msg) => {
-                        let now = chrono::Utc::now();
-                        buzz_relay::api::nip_fi::apply_nip_fi_disconnect(
-                            &state_for_nip_fi,
-                            &msg,
-                            now,
-                        );
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        buzz_relay::api::nip_fi::count_disconnect_event(
-                            nip_fi_mode,
-                            "buzz_nip_fi_disconnect_lag_total",
-                            "cross_pod",
-                            "lag",
-                            n,
-                        );
-                        tracing::warn!("NIP-FI disconnect consumer lagged by {n} messages");
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::error!("NIP-FI disconnect broadcast channel closed");
-                        break;
-                    }
-                }
-            }
-        });
+        let sources = buzz_relay::api::nip_fi::restore_sources(
+            state.db.clone(),
+            state.config.nip_fi.mode,
+            state.config.nip_fi.accept_shadow_disconnects,
+        );
+        tokio::spawn(buzz_relay::api::nip_fi::run_nip_fi_disconnect_consumer(
+            Arc::clone(&state),
+            nip_fi_disconnect_rx,
+            nip_fi_subscription,
+            sources,
+        ));
     }
+
+    // Backstop for a missed virtual revocation: rescan sockets against the
+    // shared grant table. Trust itself is read per request, never from here.
+    tokio::spawn(buzz_relay::nip_fi_virtual_trust::run_virtual_trust_poller(
+        Arc::clone(&state),
+        jwks_refresh_cancel.child_token(),
+    ));
+
+    if state.config.nip_fi.mode.evaluates() {
+        tokio::spawn(buzz_relay::nip_fi_store::run_nip_fi_store_pruner(
+            state.db.clone(),
+            buzz_db::scheduled_send::deferred_disconnect_modes(
+                state.config.nip_fi.mode.enforces()
+                    && state.config.nip_fi.accept_shadow_disconnects,
+            ),
+            jwks_refresh_cancel.child_token(),
+        ));
+    }
+
+    // Data backfills (docs/data-backfills.md). Registration and, in automatic
+    // mode, the readiness gate are settled before the health listener binds,
+    // so a required backfill never has a ready interval.
+    let backfill_cancel = CancellationToken::new();
+    let backfill_worker = {
+        let backfills = buzz_relay::backfill::Backfills::prepare(
+            &state.db,
+            Arc::clone(&state.backfills),
+            Arc::clone(&state.backfills_incomplete),
+        )
+        .await
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?;
+        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+    };
 
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
 
-    // Pool metrics: periodic background task polling DB + Redis pool stats.
+    // Pool metrics: periodic background task polling DB pool stats and probing
+    // the shared Redis command connection.
     {
         let pool_state = Arc::clone(&state);
-        let interval_secs = std::env::var("BUZZ_POOL_METRICS_INTERVAL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(10)
-            .max(1); // tokio::time::interval panics on Duration::ZERO
+        let interval_secs = process_setting(&env, &settings::POOL_METRICS_INTERVAL_SECS);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
             loop {
@@ -1632,10 +1602,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 relay_metrics::record_db_pool_metrics(relay_metrics::DbPoolMetricsInput {
                     writer: db_stats,
                     reader: read_stats,
-                    audit: audit_metrics_pool
+                    audit: audit_metrics_log
                         .as_ref()
-                        .map(buzz_db::DbPoolStats::from_pool),
-                    search: buzz_db::DbPoolStats::from_pool(&search_metrics_pool),
+                        .map(buzz_db::AuditLog::pool_stats),
+                    search: search_metrics_store.pool_stats(),
+                    search_primary: search_metrics_store.primary_pool_stats(),
+                    search_indexer: search_indexer_metrics_pool
+                        .as_ref()
+                        .map(buzz_db::SearchIndexerPool::pool_stats),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
@@ -1661,11 +1635,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     }
                 }
 
-                let rs = pool_state.redis_pool.status();
-                metrics::gauge!("buzz_redis_pool_available").set(rs.available as f64);
-                metrics::gauge!("buzz_redis_pool_size").set(rs.size as f64);
-                metrics::gauge!("buzz_redis_pool_max").set(rs.max_size as f64);
-                metrics::gauge!("buzz_redis_pool_waiting").set(rs.waiting as f64);
+                relay_metrics::probe_redis_command_connection(&pool_state.redis_pool).await;
 
                 let deletion_store = pool_state.db.deletion_store();
                 match deletion_store.reap_expired_serving_write_leases(1000).await {
@@ -1688,24 +1658,22 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    // Usage metrics: periodic background task polling per-community stats.
+    // Usage metrics: periodic background task.
     //
-    // DB-derived gauges (users, channels, messages, members, workflows, git
-    // repos, active users/channels) are SET from GROUP BY queries — one per
-    // tick. In-memory gauges (ws_connections, subscriptions, users_online)
-    // are snapshotted from live in-memory state. Both avoid inc/dec drift.
+    // In-memory gauges (ws_connections, subscriptions, users_online) are
+    // snapshotted from live in-memory state, which avoids inc/dec drift. The
+    // relay runs no usage aggregate queries against the database.
     //
     // Multi-pod semantics:
-    //   DB/storage: leader-only; dashboards must filter by
-    //               buzz_usage_poller_is_leader == 1 before aggregating.
-    //   In-memory:  each pod exports its partition → dashboard uses sum().
+    //   Storage:   leader-only; dashboards must filter by
+    //              buzz_usage_poller_is_leader == 1 before aggregating.
+    //   In-memory: each pod exports its partition → dashboard uses sum().
     {
         let usage_state = Arc::clone(&state);
-        let emission_scope = EmissionScope::from_env();
         let interval_secs = usage_interval_secs;
         let mut leader = None;
-        let mut emitted_in_memory = HashSet::new();
-        let mut fleet_schedule = FleetUsageSchedule::new();
+        // Resolved once, so a bad value warns once rather than every tick.
+        let storage_metrics = process_setting(&env, &settings::STORAGE_METRICS);
         tokio::spawn(async move {
             // Jitter the first tick by a random fraction of the interval so
             // that a rolling deploy with N pods doesn't hammer the DB
@@ -1722,14 +1690,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if let Err(e) = run_usage_metrics_tick(
-                    &usage_state,
-                    &emission_scope,
-                    &mut leader,
-                    &mut emitted_in_memory,
-                    &mut fleet_schedule,
-                )
-                .await
+                if let Err(e) =
+                    run_usage_metrics_tick(&usage_state, &mut leader, storage_metrics).await
                 {
                     error!(error = %e, "Usage metrics tick failed — skipping");
                 }
@@ -1742,15 +1704,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
-    serve(
+    // Whatever ends `serve`, an error included, the workers stop and drain
+    // below; its result is returned last.
+    let served = serve(
         router,
         health_router,
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
+        backfill_cancel.clone(),
     )
-    .await?;
+    .await;
+    outbox_shutdown.cancel();
+    let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
+    state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();
     state.db.join_push_enqueue().await;
     if let Some((matcher, delivery)) = push_workers {
@@ -1760,7 +1728,37 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         }
     }
+    // Each worker releases the items it has not started and finishes the rest
+    // before their leases end. Join them all by the one deadline; a worker
+    // still running at it is aborted, and its leases expire on their own.
+    join_workers(outbox_workers, outbox_drain_deadline).await;
+    if let Some(handle) = scheduled_release_worker {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "scheduled release worker failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("scheduled release worker timed out during shutdown");
+            }
+        }
+    }
+    // Nothing is being stored any more. Write the activity rows still held
+    // in memory, so a restart does not leave them to be rebuilt on read.
+    if !buzz_db::activity::flush_pending(ACTIVITY_FLUSH_TIMEOUT).await {
+        tracing::warn!("activity rows still unwritten at shutdown");
+    }
     state.community_revalidator_cancel.cancel();
+    concurrency_limits_cancel.cancel();
+    // The shutdown handler cancelled the backfill worker when draining
+    // began (this covers any other exit path); wait for it to give its
+    // claim back so another relay takes over at once.
+    backfill_cancel.cancel();
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
+        Err(_) => tracing::warn!("backfill worker did not stop within 5s"),
+    }
     state.dependency_sampler_cancel.cancel();
     state.dependency_completion_publisher_cancel.cancel();
 
@@ -1771,6 +1769,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         .drain(std::time::Duration::from_secs(5))
         .await;
 
+    // Last of the drains, and bounded: LaunchDarkly's final analytics flush.
+    feature_flags.close().await;
+
     // Flush pending OTEL spans before exit.
     if let telemetry::TracerInit::Enabled(tp) = tracer_init {
         if let Err(e) = tp.shutdown() {
@@ -1778,7 +1779,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    served
 }
 
 /// Cadence state after a failed JWKS refresh (no live snapshot exists).
@@ -1848,48 +1849,305 @@ async fn run_jwks_refresh_supervisor<F, Fut>(
     }
 }
 
+fn log_discovery_repair_result(
+    lookback_hours: i64,
+    result: anyhow::Result<buzz_relay::handlers::side_effects::ReconcileSummary>,
+) {
+    match result {
+        Ok(summary) => info!(
+            count = summary.repaired,
+            failed = summary.failed,
+            lookback_hours,
+            status = if lookback_hours <= 0 {
+                "disabled"
+            } else {
+                "completed"
+            },
+            "missing channel discovery startup repair finished"
+        ),
+        Err(error) => warn!(
+            %error,
+            lookback_hours,
+            "missing channel discovery startup repair failed"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod env_filter_tests {
-    use super::log_env_filter;
-    use buzz_relay::telemetry::otel_env_filter;
-    use tracing_subscriber::prelude::*;
+    use super::log_filter;
+    use buzz_relay::telemetry::{otel_filter, DirectiveFilter};
+    use std::io;
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::{fmt, prelude::*, Registry};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `emit` logs through a layer that uses `filter`.
+    fn logged(filter: DirectiveFilter<Registry>, emit: impl FnOnce()) -> String {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let layer = fmt::layer()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .with_filter(filter);
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), emit);
+        let bytes = captured.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn discovery_repair_lookback_has_no_upper_bound() {
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(24 * 400),
+            chrono::Duration::days(400)
+        );
+        assert_eq!(
+            buzz_relay::handlers::discovery_repair::lookback(i64::MAX),
+            chrono::Duration::MAX
+        );
+    }
+
+    #[test]
+    fn discovery_repair_logs_invalid_settings_and_every_result() {
+        for (raw, expected, warning) in [
+            (None, 72, false),
+            (Some("336"), 336, false),
+            (Some("0"), 0, false),
+            (Some("-1"), -1, false),
+            (Some("999999"), 999_999, false),
+            (Some("9223372036854775807"), i64::MAX, false),
+            (Some("336h"), 72, true),
+            (Some(""), 72, true),
+            (Some(" 72"), 72, true),
+            (Some("9223372036854775808"), 72, true),
+        ] {
+            let logs = logged(log_filter(None), || {
+                let value = raw.map(str::to_owned).ok_or(std::env::VarError::NotPresent);
+                assert_eq!(
+                    buzz_relay::handlers::discovery_repair::lookback_hours_from_env(value),
+                    expected
+                );
+            });
+            assert_eq!(
+                logs.contains("invalid discovery repair lookback"),
+                warning,
+                "{raw:?}: {logs}"
+            );
+        }
+        for hours in [0, -1, 72, 336] {
+            let logs = logged(log_filter(None), || {
+                super::log_discovery_repair_result(hours, Ok(Default::default()));
+            });
+            assert!(
+                logs.contains("count=0") && logs.contains("failed=0"),
+                "{logs}"
+            );
+            assert!(logs.contains(&format!("lookback_hours={hours}")), "{logs}");
+            assert!(
+                logs.contains(if hours <= 0 { "disabled" } else { "completed" }),
+                "{logs}"
+            );
+        }
+        let logs = logged(log_filter(None), || {
+            super::log_discovery_repair_result(336, Err(anyhow::anyhow!("synthetic failure")));
+        });
+        assert!(
+            logs.contains("synthetic failure") && logs.contains("lookback_hours=336"),
+            "{logs}"
+        );
+    }
+
+    fn info_from_relay_and_datastore() {
+        tracing::info!(target: "buzz_relay", "relay-info");
+        tracing::info!(target: "buzz_datastore", "datastore-info");
+    }
 
     #[test]
     fn unset_enables_datastore_only_for_otel_filter() {
-        let logs = tracing_subscriber::registry().with(log_env_filter(None));
-        tracing::subscriber::with_default(logs, || {
-            assert!(!tracing::enabled!(target: "buzz_datastore", tracing::Level::INFO));
-            assert!(tracing::enabled!(target: "buzz_relay", tracing::Level::INFO));
+        let logs = logged(log_filter(None), info_from_relay_and_datastore);
+        assert!(
+            logs.contains("relay-info") && !logs.contains("datastore-info"),
+            "{logs}"
+        );
+        let otel = logged(otel_filter(None), info_from_relay_and_datastore);
+        assert!(
+            otel.contains("relay-info") && otel.contains("datastore-info"),
+            "{otel}"
+        );
+        let access = logged(otel_filter(None), || {
+            tracing::warn!(target: "buzz_relay::access", "access-warn");
         });
-
-        let otel = tracing_subscriber::registry().with(otel_env_filter(None));
-        tracing::subscriber::with_default(otel, || {
-            assert!(tracing::enabled!(target: "buzz_datastore", tracing::Level::INFO));
-        });
+        assert!(access.is_empty(), "{access}");
     }
 
     #[test]
-    fn explicit_datastore_off_is_preserved_alone() {
-        assert_eq!(
-            otel_env_filter(Some("buzz_datastore=off")).to_string(),
-            "buzz_datastore=off"
+    fn withheld_agent_mentions_log_under_default_filters() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example"))
+                .unwrap();
+        let example = example
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap()
+            .to_owned();
+        for filter in [log_filter(None), log_filter(Some(&example))] {
+            let logs = logged(filter, || {
+                tracing::info!(target: buzz_workflow::AGENT_MENTIONS_LOG_TARGET, "withheld");
+                tracing::info!(target: "buzz_workflow::executor", "workflow-noise");
+            });
+            assert!(
+                logs.contains("withheld") && !logs.contains("workflow-noise"),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn buzz_search_logs_info_under_default_filters() {
+        let example =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.env.example"))
+                .unwrap();
+        let example = example
+            .lines()
+            .find_map(|line| line.strip_prefix("RUST_LOG="))
+            .unwrap()
+            .to_owned();
+        for filter in [log_filter(None), log_filter(Some(&example))] {
+            let logs = logged(filter, || {
+                tracing::info!(target: "buzz_search::backend", "shadow-info");
+                tracing::warn!(target: "buzz_search::indexer", "indexer-warn");
+                tracing::debug!(target: "buzz_search::indexer", "indexer-debug");
+            });
+            assert!(
+                logs.contains("shadow-info")
+                    && logs.contains("indexer-warn")
+                    && !logs.contains("indexer-debug"),
+                "{logs}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_filters_replace_the_defaults() {
+        let off = logged(
+            otel_filter(Some("buzz_datastore=off")),
+            info_from_relay_and_datastore,
+        );
+        assert!(
+            !off.contains("relay-info") && !off.contains("datastore-info"),
+            "{off}"
+        );
+        let debug = logged(otel_filter(Some("buzz_datastore=debug")), || {
+            tracing::debug!(target: "buzz_datastore", "datastore-debug");
+        });
+        assert!(debug.contains("datastore-debug"), "{debug}");
+        let warn = logged(log_filter(Some("warn")), || {
+            tracing::info!(target: "buzz_relay", "relay-info");
+            tracing::warn!(target: "buzz_relay", "relay-warn");
+        });
+        assert!(
+            warn.contains("relay-warn") && !warn.contains("relay-info"),
+            "{warn}"
         );
     }
 
-    #[test]
-    fn explicit_datastore_debug_is_preserved_alone() {
-        assert_eq!(
-            otel_env_filter(Some("buzz_datastore=debug")).to_string(),
-            "buzz_datastore=debug"
-        );
+    /// One event per target and level, each logged as `m <target> <level>`.
+    macro_rules! emit_matrix {
+        ($($target:literal),*) => {
+            /// Every marker `emit_matrix_events` logs.
+            const MATRIX: &[&str] = &[$(
+                concat!("m ", $target, " error"),
+                concat!("m ", $target, " warn"),
+                concat!("m ", $target, " info"),
+                concat!("m ", $target, " debug"),
+                concat!("m ", $target, " trace"),
+            )*];
+
+            fn emit_matrix_events() {$(
+                tracing::error!(target: $target, "{}", concat!("m ", $target, " error"));
+                tracing::warn!(target: $target, "{}", concat!("m ", $target, " warn"));
+                tracing::info!(target: $target, "{}", concat!("m ", $target, " info"));
+                tracing::debug!(target: $target, "{}", concat!("m ", $target, " debug"));
+                tracing::trace!(target: $target, "{}", concat!("m ", $target, " trace"));
+            )*}
+        };
     }
 
+    emit_matrix!(
+        "buzz_relay",
+        "buzz_relay::state",
+        "buzz_relayx",
+        "buzz_datastore",
+        "buzz_db::store",
+        "sqlx"
+    );
+
+    /// Each directive list the fast path takes enables exactly the events
+    /// `EnvFilter` would, at every level, for nested, sibling and unnamed
+    /// targets. Lists the fast path declines go to `EnvFilter` itself.
     #[test]
-    fn log_and_otel_filters_are_configured_independently() {
-        assert_eq!(log_env_filter(Some("warn")).to_string(), "warn");
-        assert_eq!(
-            otel_env_filter(Some("buzz_relay=debug")).to_string(),
-            "buzz_relay=debug"
+    fn directive_filters_log_what_env_filter_logs() {
+        for directives in [
+            "warn",
+            "trace",
+            "off",
+            "buzz_relay",
+            "buzz_relay=",
+            "buzz_relay=info",
+            "buzz_relay=info,buzz_datastore=info",
+            "buzz_relay=info,buzz_datastore=",
+            "buzz_relay=debug,sqlx=warn",
+            "info,buzz_relay=trace",
+            "buzz_relay=off,info",
+            "buzz_relay::state=trace,buzz_relay=warn",
+            "buzz_relay=warn,buzz_relay::state=trace",
+            "warn,buzz_relay=info,buzz_relay=debug",
+            "buzz_relay=ERROR,buzz_datastore=Debug",
+            "buzz_relay=info,buzz_db::store=DEBUG,off",
+            "BUZZ_RELAY=info",
+        ] {
+            let enabled = |filter: DirectiveFilter<Registry>| {
+                let logs = logged(filter, emit_matrix_events);
+                MATRIX
+                    .iter()
+                    .filter(|marker| logs.lines().any(|line| line.ends_with(*marker)))
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                enabled(buzz_relay::telemetry::directive_filter(directives)),
+                enabled(Box::new(tracing_subscriber::EnvFilter::new(directives))),
+                "{directives}"
+            );
+        }
+    }
+
+    /// A span directive still enables events only inside the named span, as
+    /// `EnvFilter` does; `Targets` would read `[conn]` as a target name.
+    #[test]
+    fn span_directives_keep_env_filter_semantics() {
+        let logs = logged(log_filter(Some("[conn]=debug")), || {
+            tracing::debug!(target: "buzz_relay", "outside");
+            let span = tracing::info_span!(target: "buzz_relay", "conn");
+            let _entered = span.enter();
+            tracing::debug!(target: "buzz_relay", "inside");
+        });
+        assert!(
+            logs.contains("inside") && !logs.contains("outside"),
+            "{logs}"
         );
     }
 }
@@ -2034,7 +2292,7 @@ async fn run_community_revalidator(
         if closed > 0 {
             tracing::info!(
                 closed,
-                "closed sockets for inactive communities during lifecycle revalidation"
+                "closed sockets for inactive communities or required authentication policy"
             );
         }
     })
@@ -2113,12 +2371,19 @@ async fn run_periodic_until_cancelled<Tick, TickFuture>(
 /// teardown reaches those stages.
 const GRACEFUL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long shutdown waits for the activity rows still in memory to be
+/// written, once serving has stopped. A write is retried every 25 ms, eight
+/// times, so this covers every retry with room for a slow database. It runs
+/// after the drain above, inside the grace period's headroom.
+const ACTIVITY_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
+    shutdown_backfills: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2167,6 +2432,9 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
+        // Stop claiming and running backfill batches while the pod drains.
+        // An in-flight batch rolls back.
+        shutdown_backfills.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -2310,68 +2578,40 @@ async fn shutdown_signal() {
         tokio::signal::ctrl_c().await.ok();
     }
 }
-/// Reconstruct a `nostr::Event` from a [`DueReminder`] row for Redis pub/sub.
-fn reminder_to_event(reminder: &buzz_db::event::DueReminder) -> nostr::Event {
-    let event_json = serde_json::json!({
-        "id": hex::encode(&reminder.id),
-        "pubkey": hex::encode(&reminder.pubkey),
-        "created_at": reminder.created_at.timestamp(),
-        "kind": reminder.kind as u16,
-        "tags": reminder.tags,
-        "content": reminder.content,
-        "sig": hex::encode(&reminder.sig),
-    });
 
-    serde_json::from_value(event_json).expect("valid event JSON from DB row")
-}
+/// How long shutdown waits for the outbox workers to stop.
+const OUTBOX_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Return the usage poll interval, with a floor that prevents a busy loop.
-fn usage_metrics_interval_secs() -> u64 {
-    std::env::var("BUZZ_USAGE_METRICS_INTERVAL_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(300)
-        .max(5)
-}
-
-/// Return a gauge lifetime that always outlives several usage-poller ticks.
-fn usage_metrics_idle_timeout_secs(interval_secs: u64) -> u64 {
-    let configured = std::env::var("BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok());
-    idle_timeout_secs(configured, interval_secs)
-}
-
-fn idle_timeout_secs(configured: Option<u64>, interval_secs: u64) -> u64 {
-    configured
-        .unwrap_or(900)
-        .max(interval_secs.saturating_mul(3))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum InMemoryMetricKey {
-    WsConnections(String),
-    UsersOnline(String),
-    Subscriptions(String),
-}
-
-impl InMemoryMetricKey {
-    fn set(&self, value: f64) {
-        match self {
-            Self::WsConnections(community) => {
-                metrics::gauge!("buzz_community_ws_connections", "community" => community.clone())
-                    .set(value);
+/// Join `workers` by `deadline`. A worker that has not stopped by then is
+/// aborted rather than detached, so it cannot keep claiming work.
+async fn join_workers(
+    workers: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
+    deadline: tokio::time::Instant,
+) {
+    for (name, mut handle) in workers {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, worker = name, "worker failed during shutdown")
             }
-            Self::UsersOnline(community) => {
-                metrics::gauge!("buzz_community_users_online_pod", "community" => community.clone())
-                    .set(value);
-            }
-            Self::Subscriptions(community) => {
-                metrics::gauge!("buzz_community_subscriptions", "community" => community.clone())
-                    .set(value);
+            Err(_) => {
+                handle.abort();
+                tracing::warn!(
+                    worker = name,
+                    "worker still running at the shutdown deadline, aborted"
+                );
             }
         }
     }
+}
+
+/// A process setting's value: its `process_env` parser never fails.
+fn process_setting<T: Clone>(
+    env: &buzz_relay::settings::registry::EnvSnapshot,
+    setting: &buzz_relay::settings::registry::Startup<T>,
+) -> T {
+    env.get(setting)
+        .unwrap_or_else(|error| unreachable!("process settings always parse: {error}"))
 }
 
 /// Refresh the exporter recency for legacy event-driven gauges without changing
@@ -2387,112 +2627,45 @@ fn refresh_legacy_active_gauge_recency() {
     metrics::gauge!("buzz_subscriptions_active").increment(0.0);
 }
 
-/// Emit pod-local gauges and zero only label keys that disappeared since the
-/// preceding tick. The key stores the resolved host label so a removed or
-/// renamed community can still receive its final zero.
-fn emit_in_memory_usage_metrics(
-    state: &AppState,
-    emission_scope: &EmissionScope,
-    host_map: Option<&HashMap<Uuid, String>>,
-    previously_emitted: &mut HashSet<InMemoryMetricKey>,
-) {
-    let connections = state.conn_manager.per_community_ws_connections();
-    let users_online = state.conn_manager.per_community_users_online();
-    let subscriptions = state.sub_registry.per_community_subscriptions();
-    let total_connections = connections.values().sum::<u64>();
-    let total_subscriptions = subscriptions.values().sum::<u64>();
+/// Emit pod-local fleet totals from live in-memory state.
+fn emit_in_memory_usage_metrics(state: &AppState) {
+    let total_connections = state
+        .conn_manager
+        .per_community_ws_connections()
+        .values()
+        .sum::<u64>();
+    let users_online = state
+        .conn_manager
+        .per_community_users_online()
+        .values()
+        .sum::<u64>();
+    let total_subscriptions = state
+        .sub_registry
+        .per_community_subscriptions()
+        .values()
+        .sum::<u64>();
 
     metrics::gauge!("buzz_total_ws_connections").set(total_connections as f64);
-    metrics::gauge!("buzz_total_users_online_pod").set(users_online.values().sum::<u64>() as f64);
+    metrics::gauge!("buzz_total_users_online_pod").set(users_online as f64);
     metrics::gauge!("buzz_total_subscriptions").set(total_subscriptions as f64);
     refresh_legacy_active_gauge_recency();
-
-    let Some(host_map) = host_map else {
-        return;
-    };
-
-    let mut current = HashSet::new();
-    for (id, host) in host_map {
-        if !emission_scope.allows(id) {
-            continue;
-        }
-        let community_id = CommunityId::from_uuid(*id);
-        let keys_and_values = [
-            (
-                InMemoryMetricKey::WsConnections(host.clone()),
-                connections.get(&community_id).copied(),
-            ),
-            (
-                InMemoryMetricKey::UsersOnline(host.clone()),
-                users_online.get(&community_id).copied(),
-            ),
-            (
-                InMemoryMetricKey::Subscriptions(host.clone()),
-                subscriptions.get(&community_id).copied(),
-            ),
-        ];
-        for (key, value) in keys_and_values {
-            if let Some(value) = value {
-                key.set(value as f64);
-                current.insert(key);
-            }
-        }
-    }
-
-    for key in dropped_in_memory_keys(previously_emitted, &current) {
-        key.set(0.0);
-    }
-    *previously_emitted = current;
-}
-
-fn dropped_in_memory_keys(
-    previously_emitted: &HashSet<InMemoryMetricKey>,
-    current: &HashSet<InMemoryMetricKey>,
-) -> Vec<InMemoryMetricKey> {
-    previously_emitted.difference(current).cloned().collect()
 }
 
 /// Run one usage-metrics tick. Every pod emits its own in-memory gauges, while
-/// one leader owns the heavier database-derived snapshot.
+/// one leader reaps expired invites and erased pin command records and
+/// publishes the stored storage snapshot.
 async fn run_usage_metrics_tick(
     state: &AppState,
-    emission_scope: &EmissionScope,
     leader: &mut Option<buzz_db::SessionLeader>,
-    emitted_in_memory: &mut HashSet<InMemoryMetricKey>,
-    fleet_schedule: &mut FleetUsageSchedule,
+    storage_metrics: storage_sweep::StorageMetricsMode,
 ) -> anyhow::Result<()> {
-    let host_map: HashMap<Uuid, String> = if emission_scope.includes_per_community() {
-        match state.db.usage_community_hosts().await {
-            Ok(hosts) => hosts
-                .into_iter()
-                .map(|community| (community.id, community.host))
-                .collect(),
-            Err(error) => {
-                if leader.is_some() {
-                    warn!("Usage metrics leader demoting: host map collection failed");
-                    *leader = None;
-                    mark_usage_leader_demoted(fleet_schedule);
-                }
-                emit_in_memory_usage_metrics(state, emission_scope, None, emitted_in_memory);
-                return Err(error.into());
-            }
-        }
-    } else {
-        HashMap::new()
-    };
-    emit_in_memory_usage_metrics(
-        state,
-        emission_scope,
-        emission_scope.includes_per_community().then_some(&host_map),
-        emitted_in_memory,
-    );
+    emit_in_memory_usage_metrics(state);
 
     let mut demoted = false;
     if let Some(leader_guard) = leader.as_mut() {
         if !leader_guard.is_live().await {
             warn!("Usage metrics leader lock connection failed liveness check; demoting");
             *leader = None;
-            mark_usage_leader_demoted(fleet_schedule);
             demoted = true;
         }
     }
@@ -2506,21 +2679,10 @@ async fn run_usage_metrics_tick(
         }
     }
     if leader.is_some() {
-        if emission_scope.includes_per_community() {
-            let result = emit_db_usage_metrics(state, emission_scope, &host_map).await;
-            record_legacy_usage_collection(result.is_ok(), fleet_schedule);
-            if let Err(error) = result {
-                warn!("Usage metrics leader demoting: DB collection failed");
-                *leader = None;
-                return Err(error);
-            }
-        } else {
-            emit_fleet_db_usage_metrics(state, fleet_schedule).await;
-        }
         let invite_retention_cutoff = chrono::Utc::now() - chrono::Duration::days(30);
         match state
             .db
-            .reap_expired_relay_invites(invite_retention_cutoff)
+            .reap_expired_relay_invites(Scope::Fleet, invite_retention_cutoff)
             .await
         {
             Ok(deleted) if deleted > 0 => {
@@ -2531,607 +2693,138 @@ async fn run_usage_metrics_tick(
                 warn!(error = %error, "failed to reap expired relay invites");
             }
         }
-        run_storage_sweep_tick(
-            state,
-            emission_scope,
-            emission_scope.includes_per_community().then_some(&host_map),
-        )
-        .await;
+        match state
+            .db
+            .reap_expired_pin_command_records(Scope::Fleet)
+            .await
+        {
+            Ok(removed) if removed > 0 => {
+                info!(removed, "reaped expired pin command records");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(error = %error, "failed to reap expired pin command records");
+            }
+        }
+        run_storage_sweep_tick(state, storage_metrics).await;
     }
 
     Ok(())
 }
 
-fn mark_usage_leader_demoted(schedule: &mut FleetUsageSchedule) {
-    schedule.reset_after_demotion(std::time::Instant::now());
-    emit_usage_snapshot_availability(schedule);
-}
-
-/// The `all` rollback collects every family on each leader tick, so a
-/// successful collection makes both families available and a failure demotes
-/// the leader. This keeps the documented availability gates valid in either
-/// emission mode.
-fn record_legacy_usage_collection(succeeded: bool, schedule: &mut FleetUsageSchedule) {
-    if succeeded {
-        schedule.mark_legacy_success(std::time::Instant::now());
-        emit_cached_fleet_usage_metrics(schedule);
-    } else {
-        mark_usage_leader_demoted(schedule);
-    }
-}
-
-fn emit_usage_snapshot_availability(schedule: &FleetUsageSchedule) {
-    let gauge = |available: bool| if available { 1.0 } else { 0.0 };
-    metrics::gauge!("buzz_usage_snapshot_available", "family" => "stock")
-        .set(gauge(schedule.stock_available()));
-    metrics::gauge!("buzz_usage_snapshot_available", "family" => "activity")
-        .set(gauge(schedule.activity_available()));
-}
-
-async fn emit_fleet_db_usage_metrics(state: &AppState, schedule: &mut FleetUsageSchedule) {
-    // Futures are lazy: a family that is not due is never polled.
-    refresh_due_fleet_usage(
-        schedule,
-        state.db.usage_fleet_stock_snapshot(),
-        state.db.usage_fleet_active_users(chrono::Utc::now()),
-    )
-    .await;
-}
-
-/// Run each due fleet collection under its relay-side deadline and apply the
-/// outcome. An expired collection is dropped and treated as a failed refresh,
-/// so a reader that stops answering cannot stall the leader's poller. The
-/// dropped reader connection is closed in the background under SQLx's
-/// bounded close-on-drop rather than returned to the shared reader pool.
-async fn refresh_due_fleet_usage(
-    schedule: &mut FleetUsageSchedule,
-    stock: impl std::future::Future<Output = FleetStockRefresh>,
-    activity: impl std::future::Future<Output = FleetActivityRefresh>,
-) {
-    let now = std::time::Instant::now();
-    if schedule.stock_due(now) {
-        let result = tokio::time::timeout(FLEET_STOCK_COLLECTION_DEADLINE, stock).await;
-        apply_stock_refresh(schedule, now, result);
-    }
-    if schedule.activity_due(now) {
-        let result = tokio::time::timeout(FLEET_ACTIVITY_COLLECTION_DEADLINE, activity).await;
-        apply_activity_refresh(schedule, now, result);
-    }
-    emit_cached_fleet_usage_metrics(schedule);
-}
-
-type FleetStockRefresh = buzz_db::Result<Option<buzz_db::usage::FleetStockSnapshot>>;
-type FleetActivityRefresh = buzz_db::Result<Option<buzz_db::usage::FleetActiveUsersSnapshot>>;
-
-/// Apply one due stock refresh. Success caches the snapshot and marks the
-/// family available; a missing proved reader, a query error, or an expired
-/// deadline keeps the cached values, marks the family unavailable, and
-/// schedules a retry.
-fn apply_stock_refresh(
-    schedule: &mut FleetUsageSchedule,
-    now: std::time::Instant,
-    result: Result<FleetStockRefresh, tokio::time::error::Elapsed>,
-) {
-    match result {
-        Ok(Ok(Some(snapshot))) => schedule.mark_stock_success(now, snapshot),
-        Ok(Ok(None)) => {
-            schedule.mark_stock_failure(now);
-            record_usage_refresh_skip("stock", "reader_unavailable");
-        }
-        Ok(Err(error)) => {
-            schedule.mark_stock_failure(now);
-            warn!(error = %error, "fleet usage stock query failed");
-            record_usage_refresh_skip("stock", "query_error");
-        }
-        Err(_) => {
-            schedule.mark_stock_failure(now);
-            warn!(
-                deadline = ?FLEET_STOCK_COLLECTION_DEADLINE,
-                "fleet usage stock collection timed out"
-            );
-            record_usage_refresh_skip("stock", "timeout");
-        }
-    }
-}
-
-/// Apply one due activity refresh with the same contract as
-/// [`apply_stock_refresh`].
-fn apply_activity_refresh(
-    schedule: &mut FleetUsageSchedule,
-    now: std::time::Instant,
-    result: Result<FleetActivityRefresh, tokio::time::error::Elapsed>,
-) {
-    match result {
-        Ok(Ok(Some(snapshot))) => schedule.mark_activity_success(now, snapshot),
-        Ok(Ok(None)) => {
-            schedule.mark_activity_failure(now);
-            record_usage_refresh_skip("activity", "reader_unavailable");
-        }
-        Ok(Err(error)) => {
-            schedule.mark_activity_failure(now);
-            warn!(error = %error, "fleet usage activity query failed");
-            record_usage_refresh_skip("activity", "query_error");
-        }
-        Err(_) => {
-            schedule.mark_activity_failure(now);
-            warn!(
-                deadline = ?FLEET_ACTIVITY_COLLECTION_DEADLINE,
-                "fleet usage activity collection timed out"
-            );
-            record_usage_refresh_skip("activity", "timeout");
-        }
-    }
-}
-
-fn record_usage_refresh_skip(family: &'static str, reason: &'static str) {
-    metrics::counter!(
-        "buzz_usage_query_skipped_total",
-        "family" => family,
-        "reason" => reason
-    )
-    .increment(1);
-}
-
-/// Refresh cached fixed-cardinality gauges on every poller tick. The
-/// Prometheus recorder evicts gauges after several idle ticks, while the
-/// underlying stock and activity queries intentionally run hourly/daily.
-/// Re-emission preserves the query cadence without letting snapshots disappear
-/// between collections; availability reports whether the latest refresh
-/// succeeded, and age reports how old the cached values are.
-fn emit_cached_fleet_usage_metrics(schedule: &FleetUsageSchedule) {
-    if let Some(snapshot) = schedule.stock_snapshot {
-        emit_fleet_stock_metrics(snapshot);
-    }
-    if let Some(snapshot) = schedule.activity_snapshot {
-        emit_fleet_active_user_metrics(snapshot);
-    }
-    emit_usage_snapshot_availability(schedule);
-
-    if let Some(last_success) = schedule.last_stock_success {
-        metrics::gauge!("buzz_usage_snapshot_age_seconds", "family" => "stock")
-            .set(last_success.elapsed().as_secs_f64());
-    }
-    if let Some(last_success) = schedule.last_activity_success {
-        metrics::gauge!("buzz_usage_snapshot_age_seconds", "family" => "activity")
-            .set(last_success.elapsed().as_secs_f64());
-    }
-}
-
-fn emit_fleet_stock_metrics(snapshot: buzz_db::usage::FleetStockSnapshot) {
-    metrics::gauge!("buzz_communities_estimated").set(snapshot.communities_estimated as f64);
-    metrics::gauge!("buzz_total_users", "type" => "human").set(snapshot.users_human as f64);
-    metrics::gauge!("buzz_total_users", "type" => "agent").set(snapshot.users_agent as f64);
-    for (kind, value) in [
-        ("stream", snapshot.channels_stream),
-        ("forum", snapshot.channels_forum),
-        ("dm", snapshot.channels_dm),
-        ("workflow", snapshot.channels_workflow),
-        ("system", snapshot.channels_system),
-    ] {
-        metrics::gauge!("buzz_total_channels", "type" => kind).set(value as f64);
-    }
-    for (role, value) in [
-        ("owner", snapshot.members_owner),
-        ("admin", snapshot.members_admin),
-        ("member", snapshot.members_member),
-    ] {
-        metrics::gauge!("buzz_total_relay_members", "role" => role).set(value as f64);
-    }
-    for (status, value) in [
-        ("active", snapshot.workflows_active),
-        ("disabled", snapshot.workflows_disabled),
-        ("archived", snapshot.workflows_archived),
-    ] {
-        metrics::gauge!("buzz_total_workflows", "status" => status).set(value as f64);
-    }
-    metrics::gauge!("buzz_total_git_repos").set(snapshot.git_repos as f64);
-}
-
-fn emit_fleet_active_user_metrics(snapshot: buzz_db::usage::FleetActiveUsersSnapshot) {
-    for (window, human, agent, unknown) in [
-        (
-            "1d",
-            snapshot.human_1d,
-            snapshot.agent_1d,
-            snapshot.unknown_1d,
-        ),
-        (
-            "7d",
-            snapshot.human_7d,
-            snapshot.agent_7d,
-            snapshot.unknown_7d,
-        ),
-        (
-            "30d",
-            snapshot.human_30d,
-            snapshot.agent_30d,
-            snapshot.unknown_30d,
-        ),
-    ] {
-        metrics::gauge!("buzz_total_active_users", "window" => window, "type" => "human")
-            .set(human as f64);
-        metrics::gauge!("buzz_total_active_users", "window" => window, "type" => "agent")
-            .set(agent as f64);
-        metrics::gauge!("buzz_total_active_users", "window" => window, "type" => "unknown")
-            .set(unknown as f64);
-    }
-}
-
 /// Read worker storage snapshots only on the existing leader metrics tick.
-async fn run_storage_sweep_tick(
-    state: &AppState,
-    emission_scope: &EmissionScope,
-    host_map: Option<&HashMap<Uuid, String>>,
-) {
-    static MODE: std::sync::OnceLock<storage_sweep::StorageMetricsMode> =
-        std::sync::OnceLock::new();
-    let mode = *MODE.get_or_init(storage_sweep::StorageMetricsMode::from_env);
-    if let Err(error) = storage_sweep::run_storage_metrics_tick(
-        &state.db,
-        &state.storage_sweep,
-        mode,
-        host_map,
-        |id| emission_scope.allows(id),
-    )
-    .await
+async fn run_storage_sweep_tick(state: &AppState, mode: storage_sweep::StorageMetricsMode) {
+    if let Err(error) =
+        storage_sweep::run_storage_metrics_tick(&state.db, &state.storage_sweep, mode).await
     {
         warn!(error = %error, "failed to load stored storage snapshot; retrying next usage tick");
     }
 }
 
-/// Emit the database-derived usage snapshot from the stable leader only.
-async fn emit_db_usage_metrics(
-    state: &AppState,
-    emission_scope: &EmissionScope,
-    host_map: &HashMap<Uuid, String>,
-) -> anyhow::Result<()> {
-    // --- Collect all DB results before emitting any metrics (C4) ---
-    //
-    // All `.await?` calls happen here. If any query fails the function returns
-    // early — no metrics are emitted for this tick — preventing a mixed
-    // fresh/stale snapshot where later gauges retain their last value while
-    // earlier ones are updated.
-
-    let community_total = state.db.usage_community_count().await?;
-    let user_rows = state.db.usage_user_counts().await?;
-    let channel_rows = state.db.usage_channel_counts().await?;
-    let message_rows = state.db.usage_message_counts().await?;
-    let relay_member_rows = state.db.usage_relay_member_counts().await?;
-    let workflow_rows = state.db.usage_workflow_counts().await?;
-    let git_repo_rows = state.db.usage_git_repo_counts().await?;
-    let active_users_1d = state.db.usage_active_user_counts("1 day").await?;
-    let active_users_7d = state.db.usage_active_user_counts("7 days").await?;
-    let active_users_30d = state.db.usage_active_user_counts("30 days").await?;
-    let active_channels_1d = state.db.usage_active_channel_counts("1 day").await?;
-    let active_channels_7d = state.db.usage_active_channel_counts("7 days").await?;
-
-    // --- Determine which community IDs receive per-community series (K1) ---
-    //
-    // `active_set` is the subset of host_map IDs that get per-community gauges
-    // this tick. Fleet-wide totals (buzz_total_*) always emit regardless.
-    let active_set: HashSet<Uuid> = host_map
-        .keys()
-        .filter(|id| emission_scope.allows(id))
-        .copied()
-        .collect();
-
-    // --- Publish phase: emit all metrics now that every query succeeded ---
-
-    // --- A. Adoption stocks (DB-polled) ---
-
-    // buzz_communities_total (no tag — fleet-wide count)
-    metrics::gauge!("buzz_communities_total").set(community_total as f64);
-
-    // buzz_community_users{community, type:human|agent}
-    // Emit from host_map so communities that have zero users still get a 0
-    // rather than keeping the last nonzero value until process restart.
-    {
-        let rows: HashMap<Uuid, _> = user_rows.into_iter().map(|r| (r.community_id, r)).collect();
-        // Fleet totals (always emitted).
-        let (total_human, total_agent): (i64, i64) = rows
-            .values()
-            .fold((0, 0), |(h, a), r| (h + r.human, a + r.agent));
-        metrics::gauge!("buzz_total_users", "type" => "human").set(total_human as f64);
-        metrics::gauge!("buzz_total_users", "type" => "agent").set(total_agent as f64);
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            let (human, agent) = rows.get(&id).map(|r| (r.human, r.agent)).unwrap_or((0, 0));
-            metrics::gauge!("buzz_community_users", "community" => community.clone(), "type" => "human")
-                .set(human as f64);
-            metrics::gauge!("buzz_community_users", "community" => community.clone(), "type" => "agent")
-                .set(agent as f64);
-        }
-    }
-
-    // buzz_community_channels{community, type}
-    // Zero-fill across all (community, channel_type) pairs so a type that
-    // drops to zero emits 0 rather than retaining its last nonzero value.
-    {
-        const CHANNEL_TYPES: &[&str] = &["stream", "forum", "dm", "workflow", "system"];
-        let rows: HashMap<(Uuid, &str), i64> = channel_rows
-            .into_iter()
-            .filter_map(|r| {
-                let matched = CHANNEL_TYPES
-                    .iter()
-                    .find(|&&t| t == r.channel_type.as_str())
-                    .map(|&t| ((r.community_id, t), r.count));
-                if matched.is_none() {
-                    warn!(
-                        channel_type = %r.channel_type,
-                        "usage_channel_counts: unrecognised channel_type — row skipped"
-                    );
-                }
-                matched
-            })
-            .collect();
-        // Fleet totals (always emitted).
-        for &ct in CHANNEL_TYPES {
-            let total: i64 = host_map
-                .keys()
-                .map(|id| rows.get(&(*id, ct)).copied().unwrap_or(0))
-                .sum();
-            metrics::gauge!("buzz_total_channels", "type" => ct).set(total as f64);
-        }
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            for &ct in CHANNEL_TYPES {
-                let count = rows.get(&(id, ct)).copied().unwrap_or(0);
-                metrics::gauge!(
-                    "buzz_community_channels",
-                    "community" => community.clone(),
-                    "type" => ct
-                )
-                .set(count as f64);
-            }
-        }
-    }
-
-    // buzz_community_messages{community}
-    // Emit 0 for communities with no messages so dashboards don't stale-read.
-    {
-        let rows: HashMap<Uuid, i64> = message_rows
-            .into_iter()
-            .map(|r| (r.community_id, r.count))
-            .collect();
-        // Fleet total (always emitted).
-        let total: i64 = rows.values().sum();
-        metrics::gauge!("buzz_total_messages").set(total as f64);
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            let count = rows.get(&id).copied().unwrap_or(0);
-            metrics::gauge!("buzz_community_messages", "community" => community.clone())
-                .set(count as f64);
-        }
-    }
-
-    // buzz_community_relay_members{community, role}
-    // Zero-fill across all (community, role) pairs; relay_members.role is a
-    // CHECK constraint over {'owner', 'admin', 'member'}.
-    {
-        const RELAY_ROLES: &[&str] = &["owner", "admin", "member"];
-        let rows: HashMap<(Uuid, &str), i64> = relay_member_rows
-            .into_iter()
-            .filter_map(|r| {
-                let matched = RELAY_ROLES
-                    .iter()
-                    .find(|&&role| role == r.role.as_str())
-                    .map(|&role| ((r.community_id, role), r.count));
-                if matched.is_none() {
-                    warn!(
-                        role = %r.role,
-                        "usage_relay_member_counts: unrecognised role — row skipped"
-                    );
-                }
-                matched
-            })
-            .collect();
-        // Fleet totals (always emitted).
-        for &role in RELAY_ROLES {
-            let total: i64 = host_map
-                .keys()
-                .map(|id| rows.get(&(*id, role)).copied().unwrap_or(0))
-                .sum();
-            metrics::gauge!("buzz_total_relay_members", "role" => role).set(total as f64);
-        }
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            for &role in RELAY_ROLES {
-                let count = rows.get(&(id, role)).copied().unwrap_or(0);
-                metrics::gauge!(
-                    "buzz_community_relay_members",
-                    "community" => community.clone(),
-                    "role" => role
-                )
-                .set(count as f64);
-            }
-        }
-    }
-
-    // buzz_community_workflows{community, status}
-    // Zero-fill across all (community, status) pairs; workflow_status is a
-    // DB enum: {'active', 'disabled', 'archived'}.
-    {
-        const WORKFLOW_STATUSES: &[&str] = &["active", "disabled", "archived"];
-        let rows: HashMap<(Uuid, &str), i64> = workflow_rows
-            .into_iter()
-            .filter_map(|r| {
-                let matched = WORKFLOW_STATUSES
-                    .iter()
-                    .find(|&&s| s == r.status.as_str())
-                    .map(|&s| ((r.community_id, s), r.count));
-                if matched.is_none() {
-                    warn!(
-                        status = %r.status,
-                        "usage_workflow_counts: unrecognised workflow status — row skipped"
-                    );
-                }
-                matched
-            })
-            .collect();
-        // Fleet totals (always emitted).
-        for &status in WORKFLOW_STATUSES {
-            let total: i64 = host_map
-                .keys()
-                .map(|id| rows.get(&(*id, status)).copied().unwrap_or(0))
-                .sum();
-            metrics::gauge!("buzz_total_workflows", "status" => status).set(total as f64);
-        }
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            for &status in WORKFLOW_STATUSES {
-                let count = rows.get(&(id, status)).copied().unwrap_or(0);
-                metrics::gauge!(
-                    "buzz_community_workflows",
-                    "community" => community.clone(),
-                    "status" => status
-                )
-                .set(count as f64);
-            }
-        }
-    }
-
-    // buzz_community_git_repos{community}
-    // Emit 0 for communities with no repos.
-    {
-        let rows: HashMap<Uuid, i64> = git_repo_rows
-            .into_iter()
-            .map(|r| (r.community_id, r.count))
-            .collect();
-        // Fleet total (always emitted).
-        let total: i64 = rows.values().sum();
-        metrics::gauge!("buzz_total_git_repos").set(total as f64);
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            let count = rows.get(&id).copied().unwrap_or(0);
-            metrics::gauge!("buzz_community_git_repos", "community" => community.clone())
-                .set(count as f64);
-        }
-    }
-
-    // --- C. Engagement — windowed DAU/WAU/MAU + active channels ---
-    // Emit 0 for window/type/community combos that had no activity; this
-    // ensures a community that was active last tick but quiet this tick reads
-    // 0 rather than retaining its last nonzero value.
-
-    for (data, label) in [
-        (active_users_1d, "1d"),
-        (active_users_7d, "7d"),
-        (active_users_30d, "30d"),
-    ] {
-        let rows: HashMap<Uuid, _> = data.into_iter().map(|r| (r.community_id, r)).collect();
-        // Fleet totals (always emitted).
-        let (total_human, total_agent, total_unknown): (i64, i64, i64) =
-            rows.values().fold((0, 0, 0), |(h, a, u), r| {
-                (h + r.human, a + r.agent, u + r.unknown)
-            });
-        metrics::gauge!("buzz_total_active_users", "window" => label, "type" => "human")
-            .set(total_human as f64);
-        metrics::gauge!("buzz_total_active_users", "window" => label, "type" => "agent")
-            .set(total_agent as f64);
-        metrics::gauge!("buzz_total_active_users", "window" => label, "type" => "unknown")
-            .set(total_unknown as f64);
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            let (human, agent, unknown) = rows
-                .get(&id)
-                .map(|r| (r.human, r.agent, r.unknown))
-                .unwrap_or((0, 0, 0));
-            metrics::gauge!(
-                "buzz_community_active_users",
-                "community" => community.clone(),
-                "window" => label,
-                "type" => "human"
-            )
-            .set(human as f64);
-            metrics::gauge!(
-                "buzz_community_active_users",
-                "community" => community.clone(),
-                "window" => label,
-                "type" => "agent"
-            )
-            .set(agent as f64);
-            metrics::gauge!(
-                "buzz_community_active_users",
-                "community" => community.clone(),
-                "window" => label,
-                "type" => "unknown"
-            )
-            .set(unknown as f64);
-        }
-    }
-
-    for (data, label) in [(active_channels_1d, "1d"), (active_channels_7d, "7d")] {
-        let rows: HashMap<Uuid, i64> = data
-            .into_iter()
-            .map(|r| (r.community_id, r.count))
-            .collect();
-        // Fleet total (always emitted).
-        let total: i64 = rows.values().sum();
-        metrics::gauge!("buzz_total_active_channels", "window" => label).set(total as f64);
-        // Per-community series (gated by active_set).
-        for (&id, community) in host_map {
-            if !active_set.contains(&id) {
-                continue;
-            }
-            let count = rows.get(&id).copied().unwrap_or(0);
-            metrics::gauge!(
-                "buzz_community_active_channels",
-                "community" => community.clone(),
-                "window" => label
-            )
-            .set(count as f64);
-        }
-    }
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
 
     use tokio_util::sync::CancellationToken;
-    use uuid::Uuid;
 
     use super::{
-        apply_activity_refresh, apply_stock_refresh, buzz_auto_migrate_enabled, connect_audit_pool,
-        counted_partition_audit, dropped_in_memory_keys, emit_cached_fleet_usage_metrics,
-        idle_timeout_secs, jwks_next_retry_after_failed_refresh, nip_fi_jwks_refresh_loop,
-        record_legacy_usage_collection, refresh_due_fleet_usage,
-        refresh_legacy_active_gauge_recency, relay_keypair_from_config,
+        counted_partition_audit, join_workers, jwks_next_retry_after_failed_refresh,
+        nip_fi_jwks_refresh_loop, refresh_legacy_active_gauge_recency, relay_keypair_from_config,
         run_jwks_refresh_supervisor, run_periodic_until_cancelled, startup_partition_audit,
-        EmissionScope, FleetUsageSchedule, InMemoryMetricKey, PartitionAuditSchedule,
-        FLEET_ACTIVITY_COLLECTION_DEADLINE, FLEET_STOCK_COLLECTION_DEADLINE,
+        PartitionAuditSchedule,
     };
-    use buzz_db::DbConfig;
+
+    struct Uninitialized;
+
+    impl buzz_relay::settings::flags::FlagEvaluator for Uninitialized {
+        fn bool_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            None
+        }
+        fn int_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            None
+        }
+        fn str_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
+        }
+        fn initialized(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn indexer_flags_getter_waits_for_the_provider() {
+        let flags = |evaluator: Arc<dyn buzz_relay::settings::flags::FlagEvaluator>| {
+            Arc::new(
+                buzz_relay::settings::provider::FeatureFlags::from_evaluator("test", evaluator),
+            )
+        };
+        assert!(super::search_indexer_flags_getter(&flags(Arc::new(Uninitialized)))().is_none());
+        let served = super::search_indexer_flags_getter(&flags(Arc::new(
+            buzz_relay::settings::flags::StaticEvaluator,
+        )))()
+        .expect("the static provider is always initialized");
+        assert!(served.indexing);
+        assert!(served.backfill);
+        assert_eq!(served.workers, 0);
+    }
     use metrics::GaugeFn;
     use metrics_util::{
         debugging::DebugValue,
         registry::{GenerationalAtomicStorage, Registry},
     };
+
+    /// Workers that watch one shared token stop when it is cancelled and are
+    /// joined within the deadline. A worker that ignores it is aborted at the
+    /// deadline rather than detached, and joining the others is not held up
+    /// past that one deadline.
+    #[tokio::test(start_paused = true)]
+    async fn join_workers_stops_the_stragglers_at_one_shared_deadline() {
+        let shutdown = CancellationToken::new();
+        let mut workers: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
+        for name in ["first", "second"] {
+            let stop = shutdown.clone();
+            workers.push((name, tokio::spawn(async move { stop.cancelled().await })));
+        }
+        // Holds a sender that is dropped only when the task is dropped.
+        let (alive, gone) = tokio::sync::oneshot::channel::<()>();
+        workers.push((
+            "stuck",
+            tokio::spawn(async move {
+                let _alive = alive;
+                std::future::pending::<()>().await;
+            }),
+        ));
+
+        shutdown.cancel();
+        let start = tokio::time::Instant::now();
+        join_workers(workers, start + Duration::from_secs(10)).await;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(10),
+            "the stuck worker is waited for until the deadline, once"
+        );
+        assert!(
+            gone.await.is_err(),
+            "a worker still running at the deadline is aborted, not detached"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_loop_exits_immediately_on_cancellation() {
@@ -3156,81 +2849,6 @@ mod tests {
             .expect("loop must not wait for the next interval")
             .expect("loop task");
         assert!(tick_count.load(std::sync::atomic::Ordering::Relaxed) <= 1);
-    }
-
-    async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-        let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
-        let pool = connect_audit_pool(&DbConfig {
-            database_url,
-            max_connections: 2,
-            min_connections: 0,
-            lock_timeout_ms: 500,
-            idle_txn_timeout_ms: 60_000,
-            statement_timeout_ms: 0,
-            ..DbConfig::default()
-        })
-        .await
-        .expect("connect audit writer pool");
-
-        let (lock, idle, statement): (String, String, String) = sqlx::query_as(
-            "SELECT current_setting('lock_timeout'), \
-                    current_setting('idle_in_transaction_session_timeout'), \
-                    current_setting('statement_timeout')",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read effective audit writer GUCs");
-        assert_eq!(lock, "500ms");
-        assert_eq!(idle, "1min");
-        assert_eq!(
-            statement, "5min",
-            "a disabled statement timeout installs the maximum"
-        );
-        let push: String = sqlx::query_scalar("SELECT current_setting('buzz.push_enabled')")
-            .fetch_one(&pool)
-            .await
-            .expect("audit pool push setting");
-        assert_eq!(push, "off");
-
-        let lock_key = i64::from_be_bytes(
-            Uuid::new_v4().as_bytes()[..8]
-                .try_into()
-                .expect("eight UUID bytes"),
-        );
-        let mut holder = pool.acquire().await.expect("audit lock holder");
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("hold audit advisory lock");
-
-        let started = std::time::Instant::now();
-        let mut waiter = pool.acquire().await.expect("audit lock waiter");
-        let error = sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(lock_key)
-            .execute(&mut *waiter)
-            .await
-            .expect_err("audit advisory-lock waiter must time out");
-        let code = match &error {
-            sqlx::Error::Database(db_error) => db_error.code().map(|code| code.to_string()),
-            other => panic!("expected database error, got {other:?}"),
-        };
-        assert_eq!(code.as_deref(), Some("55P03"));
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(lock_key)
-            .execute(&mut *holder)
-            .await
-            .expect("release audit advisory lock");
-    }
-
-    mod postgres_tests {
-        #[tokio::test]
-        #[ignore = "requires Postgres"]
-        async fn audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits() {
-            super::audit_writer_pool_installs_timeouts_and_bounds_advisory_lock_waits().await;
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -3472,33 +3090,32 @@ mod tests {
         assert_eq!(aggregate_audit_failures(&counters), 1);
         // Each per-table attempt, including the one inside maintenance, still has
         // its own error outcome.
-        for table in ["events", "delivery_log"] {
-            let errors: u64 = counters
-                .iter()
-                .filter(|(name, labels, _)| {
-                    name == "buzz_partition_audit_runs_total"
-                        && labels.contains(&("table".to_string(), table.to_string()))
-                        && labels.contains(&("outcome".to_string(), "error".to_string()))
-                })
-                .map(|(_, _, value)| value)
-                .sum();
-            assert_eq!(errors, 2, "{table}");
-        }
+        let errors: u64 = counters
+            .iter()
+            .filter(|(name, labels, _)| {
+                name == "buzz_partition_audit_runs_total"
+                    && labels.contains(&("table".to_string(), "events".to_string()))
+                    && labels.contains(&("outcome".to_string(), "error".to_string()))
+            })
+            .map(|(_, _, value)| value)
+            .sum();
+        assert_eq!(errors, 2, "events");
     }
 
     #[test]
-    fn buzz_auto_migrate_is_opt_in() {
-        assert!(!buzz_auto_migrate_enabled(None));
-        assert!(!buzz_auto_migrate_enabled(Some("")));
-        assert!(!buzz_auto_migrate_enabled(Some("false")));
-        assert!(!buzz_auto_migrate_enabled(Some("0")));
-        assert!(!buzz_auto_migrate_enabled(Some("no")));
+    fn opt_in_flags_default_off() {
+        use buzz_relay::process_env::opt_in as opt_in_flag;
+        assert!(!opt_in_flag(None));
+        assert!(!opt_in_flag(Some("")));
+        assert!(!opt_in_flag(Some("false")));
+        assert!(!opt_in_flag(Some("0")));
+        assert!(!opt_in_flag(Some("no")));
 
-        assert!(buzz_auto_migrate_enabled(Some("true")));
-        assert!(buzz_auto_migrate_enabled(Some("TRUE")));
-        assert!(buzz_auto_migrate_enabled(Some(" 1 ")));
-        assert!(buzz_auto_migrate_enabled(Some("yes")));
-        assert!(buzz_auto_migrate_enabled(Some("on")));
+        assert!(opt_in_flag(Some("true")));
+        assert!(opt_in_flag(Some("TRUE")));
+        assert!(opt_in_flag(Some(" 1 ")));
+        assert!(opt_in_flag(Some("yes")));
+        assert!(opt_in_flag(Some("on")));
     }
 
     #[test]
@@ -3516,465 +3133,6 @@ mod tests {
         let result = relay_keypair_from_config(None);
 
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_emission_scope_off_disallows_every_community() {
-        assert!(EmissionScope::All.allows(&Uuid::new_v4()));
-        assert!(!EmissionScope::Off.allows(&Uuid::new_v4()));
-    }
-
-    #[test]
-    fn usage_metrics_default_to_fleet_only() {
-        assert!(matches!(EmissionScope::parse(""), EmissionScope::Off));
-        assert!(matches!(
-            EmissionScope::parse("not-a-mode"),
-            EmissionScope::Off
-        ));
-        assert!(matches!(EmissionScope::parse("all"), EmissionScope::All));
-    }
-
-    #[test]
-    fn fleet_usage_families_have_independent_cadences() {
-        let now = std::time::Instant::now();
-        let mut schedule = FleetUsageSchedule::new_at(
-            now,
-            Duration::from_secs(60),
-            Duration::from_secs(600),
-            Duration::from_secs(10),
-        );
-        assert!(schedule.stock_due(now));
-        assert!(schedule.activity_due(now));
-        assert!(!schedule.stock_available());
-        assert!(!schedule.activity_available());
-
-        schedule.mark_stock_failure(now);
-        assert!(!schedule.stock_due(now + Duration::from_secs(9)));
-        assert!(schedule.stock_due(now + Duration::from_secs(10)));
-        assert!(schedule.activity_due(now));
-
-        let stock_success = now + Duration::from_secs(10);
-        let stock_snapshot = buzz_db::usage::FleetStockSnapshot {
-            communities_estimated: 7,
-            ..Default::default()
-        };
-        schedule.mark_stock_success(stock_success, stock_snapshot);
-        assert!(schedule.stock_available());
-        assert_eq!(
-            schedule
-                .stock_snapshot
-                .expect("cached stock snapshot")
-                .communities_estimated,
-            7
-        );
-        assert!(!schedule.stock_due(stock_success + Duration::from_secs(59)));
-        assert!(schedule.stock_due(stock_success + Duration::from_secs(60)));
-
-        schedule.mark_activity_failure(now);
-        assert!(!schedule.activity_due(now + Duration::from_secs(9)));
-        assert!(schedule.activity_due(now + Duration::from_secs(10)));
-
-        let activity_success = now + Duration::from_secs(10);
-        let activity_snapshot = buzz_db::usage::FleetActiveUsersSnapshot {
-            human_1d: 3,
-            ..Default::default()
-        };
-        schedule.mark_activity_success(activity_success, activity_snapshot);
-        assert!(schedule.activity_available());
-        assert_eq!(
-            schedule
-                .activity_snapshot
-                .expect("cached activity snapshot")
-                .human_1d,
-            3
-        );
-        assert!(!schedule.activity_due(activity_success + Duration::from_secs(599)));
-        assert!(schedule.activity_due(activity_success + Duration::from_secs(600)));
-
-        let demoted_at = activity_success + Duration::from_secs(20);
-        schedule.reset_after_demotion(demoted_at);
-        assert!(!schedule.stock_available());
-        assert!(!schedule.activity_available());
-        assert!(schedule.stock_due(demoted_at));
-        assert!(schedule.activity_due(demoted_at));
-    }
-
-    fn usage_metric_values(
-        recorder: &metrics_util::debugging::DebuggingRecorder,
-    ) -> std::collections::HashMap<String, f64> {
-        recorder
-            .snapshotter()
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter_map(|(key, _, _, value)| {
-                let name = key.key().name();
-                let label = key
-                    .key()
-                    .labels()
-                    .map(|label| format!("{}={}", label.key(), label.value()))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                match value {
-                    DebugValue::Gauge(value) => {
-                        Some((format!("{name}{{{label}}}"), value.into_inner()))
-                    }
-                    DebugValue::Counter(value) => {
-                        Some((format!("{name}{{{label}}}"), value as f64))
-                    }
-                    _ => None,
-                }
-            })
-            .collect()
-    }
-
-    /// Drives the production refresh-to-availability mapping
-    /// (`apply_*_refresh`) through success -> skipped/failed refresh ->
-    /// recovery and asserts the emitted gauges, the retained cached values,
-    /// the skip reason, and the retry schedule.
-    #[test]
-    fn fleet_refresh_outcomes_drive_availability_through_production_mapping() {
-        let now = std::time::Instant::now();
-        let retry = Duration::from_secs(10);
-        let stock = buzz_db::usage::FleetStockSnapshot {
-            communities_estimated: 7,
-            ..Default::default()
-        };
-        let activity = buzz_db::usage::FleetActiveUsersSnapshot {
-            human_1d: 3,
-            ..Default::default()
-        };
-        let stock_available = "buzz_usage_snapshot_available{family=stock}";
-        let activity_available = "buzz_usage_snapshot_available{family=activity}";
-        let cached_stock = "buzz_communities_estimated{}";
-        let cached_activity = "buzz_total_active_users{window=1d,type=human}";
-
-        for (query_error, reason) in [(false, "reader_unavailable"), (true, "query_error")] {
-            let mut schedule = FleetUsageSchedule::new_at(
-                now,
-                Duration::from_secs(60),
-                Duration::from_secs(600),
-                retry,
-            );
-            let tick = |schedule: &mut FleetUsageSchedule,
-                        at: std::time::Instant,
-                        stock_result,
-                        activity_result| {
-                let recorder = metrics_util::debugging::DebuggingRecorder::new();
-                metrics::with_local_recorder(&recorder, || {
-                    apply_stock_refresh(schedule, at, Ok(stock_result));
-                    apply_activity_refresh(schedule, at, Ok(activity_result));
-                    emit_cached_fleet_usage_metrics(schedule);
-                });
-                usage_metric_values(&recorder)
-            };
-
-            let values = tick(&mut schedule, now, Ok(Some(stock)), Ok(Some(activity)));
-            assert_eq!(values.get(stock_available), Some(&1.0), "{reason}");
-            assert_eq!(values.get(activity_available), Some(&1.0), "{reason}");
-
-            let failed_at = now + Duration::from_secs(600);
-            let values = if query_error {
-                tick(
-                    &mut schedule,
-                    failed_at,
-                    Err(buzz_db::DbError::AuthEventRejected),
-                    Err(buzz_db::DbError::AuthEventRejected),
-                )
-            } else {
-                tick(&mut schedule, failed_at, Ok(None), Ok(None))
-            };
-            assert_eq!(values.get(stock_available), Some(&0.0), "{reason}");
-            assert_eq!(values.get(activity_available), Some(&0.0), "{reason}");
-            assert_eq!(values.get(cached_stock), Some(&7.0), "{reason}");
-            assert_eq!(values.get(cached_activity), Some(&3.0), "{reason}");
-            for family in ["stock", "activity"] {
-                let key =
-                    format!("buzz_usage_query_skipped_total{{family={family},reason={reason}}}");
-                assert_eq!(values.get(&key), Some(&1.0), "{key}");
-            }
-            assert!(!schedule.stock_due(failed_at + retry - Duration::from_millis(1)));
-            assert!(schedule.stock_due(failed_at + retry));
-            assert!(schedule.activity_due(failed_at + retry));
-
-            let recovered_at = failed_at + retry;
-            let values = tick(
-                &mut schedule,
-                recovered_at,
-                Ok(Some(stock)),
-                Ok(Some(activity)),
-            );
-            assert_eq!(values.get(stock_available), Some(&1.0), "{reason}");
-            assert_eq!(values.get(activity_available), Some(&1.0), "{reason}");
-            assert!(
-                !values
-                    .keys()
-                    .any(|key| key.starts_with("buzz_usage_query_skipped_total")),
-                "{reason}: recovery must not record a skip"
-            );
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn each_fleet_family_is_abandoned_at_its_own_deadline() {
-        let stock = || std::future::ready(Ok(Some(buzz_db::usage::FleetStockSnapshot::default())));
-        let activity = || {
-            std::future::ready(Ok(
-                Some(buzz_db::usage::FleetActiveUsersSnapshot::default()),
-            ))
-        };
-        let schedule = || {
-            FleetUsageSchedule::new_at(
-                std::time::Instant::now(),
-                Duration::ZERO,
-                Duration::ZERO,
-                Duration::from_secs(60),
-            )
-        };
-
-        // The outer bound turns a missing deadline into a failure instead of
-        // a hang under paused time.
-        async fn bounded(refresh: impl std::future::Future<Output = ()>) {
-            tokio::time::timeout(Duration::from_secs(60 * 60), refresh)
-                .await
-                .expect("a stalled family must be abandoned at its deadline");
-        }
-
-        let started = tokio::time::Instant::now();
-        bounded(refresh_due_fleet_usage(
-            &mut schedule(),
-            std::future::pending(),
-            activity(),
-        ))
-        .await;
-        assert_eq!(
-            tokio::time::Instant::now() - started,
-            FLEET_STOCK_COLLECTION_DEADLINE
-        );
-
-        let started = tokio::time::Instant::now();
-        bounded(refresh_due_fleet_usage(
-            &mut schedule(),
-            stock(),
-            std::future::pending(),
-        ))
-        .await;
-        assert_eq!(
-            tokio::time::Instant::now() - started,
-            FLEET_ACTIVITY_COLLECTION_DEADLINE
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stalled_fleet_collection_times_out_into_failed_refresh() {
-        let retry = Duration::from_secs(60);
-        let started = std::time::Instant::now();
-        // Zero cadences keep both families due after the seeded success.
-        let mut schedule =
-            FleetUsageSchedule::new_at(started, Duration::ZERO, Duration::ZERO, retry);
-        schedule.mark_stock_success(
-            started,
-            buzz_db::usage::FleetStockSnapshot {
-                communities_estimated: 7,
-                ..Default::default()
-            },
-        );
-        schedule.mark_activity_success(
-            started,
-            buzz_db::usage::FleetActiveUsersSnapshot {
-                human_1d: 3,
-                ..Default::default()
-            },
-        );
-
-        let recorder = metrics_util::debugging::DebuggingRecorder::new();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let tick_started = tokio::time::Instant::now();
-        let before = std::time::Instant::now();
-        // A reader that never answers: neither collection ever completes.
-        tokio::time::timeout(
-            Duration::from_secs(60 * 60),
-            refresh_due_fleet_usage(
-                &mut schedule,
-                std::future::pending(),
-                std::future::pending(),
-            ),
-        )
-        .await
-        .expect("a stalled reader must not stall the poller tick");
-        let after = std::time::Instant::now();
-        assert_eq!(
-            tokio::time::Instant::now() - tick_started,
-            FLEET_STOCK_COLLECTION_DEADLINE + FLEET_ACTIVITY_COLLECTION_DEADLINE,
-            "each family is abandoned at its own deadline"
-        );
-
-        let values = usage_metric_values(&recorder);
-        assert_eq!(
-            values.get("buzz_usage_snapshot_available{family=stock}"),
-            Some(&0.0)
-        );
-        assert_eq!(
-            values.get("buzz_usage_snapshot_available{family=activity}"),
-            Some(&0.0)
-        );
-        assert_eq!(values.get("buzz_communities_estimated{}"), Some(&7.0));
-        assert_eq!(
-            values.get("buzz_total_active_users{window=1d,type=human}"),
-            Some(&3.0)
-        );
-        for family in ["stock", "activity"] {
-            let key = format!("buzz_usage_query_skipped_total{{family={family},reason=timeout}}");
-            assert_eq!(values.get(&key), Some(&1.0), "{key}");
-        }
-        // An abandoned collection records no route decision; the documented
-        // signal is the timeout skip above.
-        assert!(
-            !values
-                .keys()
-                .any(|key| key.starts_with("buzz_db_route_decision")),
-            "a timed-out collection must not record a route decision"
-        );
-        assert!(!schedule.stock_due(before + retry - Duration::from_millis(1)));
-        assert!(!schedule.activity_due(before + retry - Duration::from_millis(1)));
-        assert!(schedule.stock_due(after + retry));
-        assert!(schedule.activity_due(after + retry));
-
-        // The next tick still runs and a successful collection recovers.
-        schedule.next_stock = after;
-        schedule.next_activity = after;
-        refresh_due_fleet_usage(
-            &mut schedule,
-            std::future::ready(Ok(Some(buzz_db::usage::FleetStockSnapshot {
-                communities_estimated: 8,
-                ..Default::default()
-            }))),
-            std::future::ready(Ok(Some(buzz_db::usage::FleetActiveUsersSnapshot {
-                human_1d: 4,
-                ..Default::default()
-            }))),
-        )
-        .await;
-        let values = usage_metric_values(&recorder);
-        assert_eq!(
-            values.get("buzz_usage_snapshot_available{family=stock}"),
-            Some(&1.0)
-        );
-        assert_eq!(
-            values.get("buzz_usage_snapshot_available{family=activity}"),
-            Some(&1.0)
-        );
-        assert_eq!(values.get("buzz_communities_estimated{}"), Some(&8.0));
-        assert_eq!(
-            values.get("buzz_total_active_users{window=1d,type=human}"),
-            Some(&4.0)
-        );
-    }
-
-    #[test]
-    fn failed_fleet_refresh_marks_cached_snapshot_unavailable_until_recovery() {
-        let now = std::time::Instant::now();
-        let mut schedule = FleetUsageSchedule::new_at(
-            now,
-            Duration::from_secs(60),
-            Duration::from_secs(600),
-            Duration::from_secs(10),
-        );
-        let stock = buzz_db::usage::FleetStockSnapshot {
-            communities_estimated: 7,
-            ..Default::default()
-        };
-        let activity = buzz_db::usage::FleetActiveUsersSnapshot {
-            human_1d: 3,
-            ..Default::default()
-        };
-        let stock_available = "buzz_usage_snapshot_available{family=stock}";
-        let activity_available = "buzz_usage_snapshot_available{family=activity}";
-        let emit = |schedule: &FleetUsageSchedule| {
-            let recorder = metrics_util::debugging::DebuggingRecorder::new();
-            metrics::with_local_recorder(&recorder, || emit_cached_fleet_usage_metrics(schedule));
-            usage_metric_values(&recorder)
-        };
-
-        schedule.mark_stock_success(now, stock);
-        schedule.mark_activity_success(now, activity);
-        let values = emit(&schedule);
-        assert_eq!(values.get(stock_available), Some(&1.0));
-        assert_eq!(values.get(activity_available), Some(&1.0));
-
-        // A failed due refresh keeps the last values visible, but no longer
-        // advertises them as available.
-        let failed_at = now + Duration::from_secs(600);
-        schedule.mark_stock_failure(failed_at);
-        schedule.mark_activity_failure(failed_at);
-        let values = emit(&schedule);
-        assert_eq!(values.get(stock_available), Some(&0.0));
-        assert_eq!(values.get(activity_available), Some(&0.0));
-        assert_eq!(values.get("buzz_communities_estimated{}"), Some(&7.0));
-        assert_eq!(
-            values.get("buzz_total_active_users{window=1d,type=human}"),
-            Some(&3.0)
-        );
-        assert!(schedule.stock_due(failed_at + Duration::from_secs(10)));
-        assert!(schedule.activity_due(failed_at + Duration::from_secs(10)));
-
-        let recovered_at = failed_at + Duration::from_secs(10);
-        schedule.mark_stock_success(recovered_at, stock);
-        schedule.mark_activity_success(recovered_at, activity);
-        let values = emit(&schedule);
-        assert_eq!(values.get(stock_available), Some(&1.0));
-        assert_eq!(values.get(activity_available), Some(&1.0));
-    }
-
-    #[test]
-    fn legacy_collection_publishes_coherent_availability() {
-        let mut schedule = FleetUsageSchedule::new_at(
-            std::time::Instant::now(),
-            Duration::from_secs(60),
-            Duration::from_secs(600),
-            Duration::from_secs(10),
-        );
-        let stock_available = "buzz_usage_snapshot_available{family=stock}";
-        let activity_available = "buzz_usage_snapshot_available{family=activity}";
-        let mut record = |succeeded: bool| {
-            let recorder = metrics_util::debugging::DebuggingRecorder::new();
-            metrics::with_local_recorder(&recorder, || {
-                record_legacy_usage_collection(succeeded, &mut schedule)
-            });
-            usage_metric_values(&recorder)
-        };
-
-        for (succeeded, expected) in [(true, 1.0), (false, 0.0), (true, 1.0)] {
-            let values = record(succeeded);
-            assert_eq!(values.get(stock_available), Some(&expected), "{succeeded}");
-            assert_eq!(
-                values.get(activity_available),
-                Some(&expected),
-                "{succeeded}"
-            );
-            // Age is the companion freshness signal; it must exist after a
-            // successful rollback collection and not after a demotion.
-            for family in ["stock", "activity"] {
-                let age = format!("buzz_usage_snapshot_age_seconds{{family={family}}}");
-                assert_eq!(values.contains_key(&age), succeeded, "{age}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_dropped_in_memory_keys_preserves_resolved_host_label() {
-        let previous = HashSet::from([
-            InMemoryMetricKey::WsConnections("removed.example".to_owned()),
-            InMemoryMetricKey::UsersOnline("live.example".to_owned()),
-        ]);
-        let current = HashSet::from([InMemoryMetricKey::UsersOnline("live.example".to_owned())]);
-
-        assert_eq!(
-            dropped_in_memory_keys(&previous, &current),
-            vec![InMemoryMetricKey::WsConnections(
-                "removed.example".to_owned()
-            )]
-        );
     }
 
     #[test]
@@ -4031,9 +3189,10 @@ mod tests {
 
     #[test]
     fn test_idle_timeout_is_at_least_three_metric_refresh_intervals() {
-        assert_eq!(idle_timeout_secs(None, 300), 900);
-        assert_eq!(idle_timeout_secs(Some(10), 1_000), 3_000);
-        assert_eq!(idle_timeout_secs(None, 86_400), 259_200);
+        use buzz_relay::process_env::usage_metrics_idle_timeout_secs as idle;
+        assert_eq!(idle(None, 300), 900);
+        assert_eq!(idle(Some("10"), 1_000), 3_000);
+        assert_eq!(idle(None, 86_400), 259_200);
     }
 
     // ── F1: JWKS hard-dead recovery cadence ──────────────────────────────────
@@ -5314,4 +4473,53 @@ mod composition_tests {
             &captured[..captured.len().min(500)]
         );
     }
+}
+
+/// Load the environment once; config and settings both read this snapshot.
+fn load_config() -> Result<
+    (Arc<buzz_relay::settings::registry::EnvSnapshot>, Config),
+    buzz_relay::config::ConfigError,
+> {
+    let env = buzz_relay::config::load_env()?;
+    let config = Config::from_snapshot(&env)?;
+    Ok((env, config))
+}
+
+/// Read the live indexer settings at the start of each indexer pass, or
+/// nothing while the flag provider has not initialized.
+fn search_indexer_flags_getter(
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
+) -> buzz_search::indexer::IndexerFlagsGetter {
+    use settings::{SEARCH_BACKFILL_ENABLED, SEARCH_INDEXER_ENABLED, SEARCH_INDEXER_WORKER_LIMIT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let settings = flags.settings();
+        if !settings.provider_initialized() {
+            return None;
+        }
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
+        Some(buzz_search::indexer::IndexerFlags {
+            indexing: settings.get(&SEARCH_INDEXER_ENABLED, &context),
+            backfill: settings.get(&SEARCH_BACKFILL_ENABLED, &context),
+            workers: settings.get(&SEARCH_INDEXER_WORKER_LIMIT, &context),
+        })
+    })
+}
+
+/// Read the live search backend mode and shadow sample percent on each query.
+fn search_backend_getter(
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
+) -> buzz_search::BackendGetter {
+    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    let flags = Arc::clone(feature_flags);
+    Arc::new(move || {
+        let context = buzz_relay::settings::flags::EvaluationContext::for_process();
+        let settings = flags.settings();
+        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
+            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
+            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
+            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
+        };
+        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+    })
 }

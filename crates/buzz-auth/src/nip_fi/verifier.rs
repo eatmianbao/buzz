@@ -25,7 +25,9 @@
 //!   `now < iat + maximum_assertion_age`, `nbf <= now + skew`, equality at an
 //!   expiry is expired.
 
-use super::assertion::{CanonicalCapabilities, RevalidationDependencies, VerifiedAssertion};
+use super::assertion::{
+    ActorClass, CanonicalCapabilities, RevalidationDependencies, VerifiedAssertion,
+};
 use super::community::CommunityBinding;
 use super::config::{
     is_asymmetric_algorithm, ClientSubjectPosture, FreshnessClass, IssuerPolicy, IssuerRegistry,
@@ -443,7 +445,8 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
         let owner = parse_owner_claim(owner_rule, &claims, asserted_key)?;
 
         let now = Utc::now();
-        let deadlines = self.check_time_and_deadlines(policy, &key_set, &claims, now)?;
+        let (issued_at, deadlines) =
+            self.check_time_and_deadlines(policy, &key_set, &claims, now)?;
         let capabilities = capture_capabilities(policy, &claims);
 
         // Offline validation (token-class, key, signature, audience, claims,
@@ -458,13 +461,60 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             return Err(VerifierError::StatusWitnessUnavailable);
         }
 
+        // The class follows the token type, the owner claim and the subject
+        // class alone. An unclassified subject was denied above; it would be
+        // a client here, never a person.
+        let actor_class = match policy.token_class() {
+            TokenClass::DedicatedNipFi if owner.is_some() => ActorClass::Agent,
+            TokenClass::DedicatedNipFi => ActorClass::Person,
+            TokenClass::AccessTokenAtJwt { subject_class } => match subject_class.classify(
+                claims
+                    .get(subject_class.marker_claim())
+                    .and_then(Value::as_str),
+            ) {
+                Some(SubjectClass::ResourceOwner) => ActorClass::Person,
+                _ => ActorClass::Client,
+            },
+        };
+
+        // This optional evidence has no effect on admission, capabilities or
+        // class. Agents carry no profile, OAuth client subjects carry no evidence.
+        let profile_assertion = if actor_class != ActorClass::Client {
+            Some(super::public_profile::ProfileAssertion {
+                issued_at: parse_numeric_date(&claims["iat"])?,
+                profile: if owner.is_some() {
+                    None
+                } else {
+                    token
+                        .split('.')
+                        .nth(1)
+                        .and_then(|segment| base64url_decode(segment).ok())
+                        .and_then(|bytes| {
+                            serde_json::from_slice::<
+                                std::collections::HashMap<String, Box<serde_json::value::RawValue>>,
+                            >(&bytes)
+                            .ok()
+                        })
+                        .and_then(|raw| {
+                            raw.get("nostr_public_profile").and_then(|value| {
+                                super::public_profile::PublicProfile::from_json(value.get())
+                            })
+                        })
+                },
+            })
+        } else {
+            None
+        };
+
         Ok(VerifiedAssertion::seal(
             policy.issuer().to_owned(),
             subject,
             asserted_key,
             owner,
+            actor_class,
             capabilities,
             deadlines,
+            issued_at,
             policy.id_for_community(community.expected_aud()),
             self.transport_contract_id,
             RevalidationDependencies::new(
@@ -473,7 +523,8 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
                 key_set.hard_deadline,
                 token.to_owned(),
             ),
-        ))
+        )
+        .with_profile_assertion(profile_assertion))
     }
 
     fn unverified_issuer(&self, token: &str) -> Result<String, VerifierError> {
@@ -487,7 +538,7 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
         key_set: &AssertionKeySet,
         claims: &Map<String, Value>,
         now: DateTime<Utc>,
-    ) -> Result<Vec<DateTime<Utc>>, VerifierError> {
+    ) -> Result<(DateTime<Utc>, Vec<DateTime<Utc>>), VerifierError> {
         let iat = numeric_date(claims, "iat")?;
         let exp = numeric_date(claims, "exp")?;
         let skew = seconds(policy.skew_seconds());
@@ -524,7 +575,7 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             policy.freshness(),
             FreshnessClass::OfflineJwt | FreshnessClass::CurrentStatus
         ));
-        Ok(deadlines)
+        Ok((iat, deadlines))
     }
 }
 
@@ -1054,7 +1105,7 @@ pub(super) fn parse_unique_claims(token: &str) -> Result<Map<String, Value>, Ver
 /// verifier that reads the first occurrence — a parser-differential ambiguity
 /// (NIP-FI.md, "rejects ambiguous protected-header or claim members"). This
 /// visitor rejects the second occurrence outright.
-fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError> {
+pub(super) fn parse_unique_object(bytes: &[u8]) -> Result<Map<String, Value>, VerifierError> {
     struct UniqueObject;
 
     impl<'de> Visitor<'de> for UniqueObject {

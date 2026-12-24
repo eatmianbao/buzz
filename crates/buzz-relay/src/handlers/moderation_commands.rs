@@ -56,6 +56,7 @@
 //! direct-processing dispatch) for 9040–9044 belong to L3 (Perci):
 //! coordinate, don't edit ingest.rs.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use buzz_core::kind::{
@@ -105,7 +106,7 @@ pub async fn handle_moderation_command(
     // tenant-scoped restriction before any command can lift or mutate it.
     let restriction = state
         .db
-        .moderation_restriction_state(tenant.community(), &actor)
+        .moderation_restriction_state(Scope::Home(tenant.community()), &actor)
         .await
         .map_err(|e| {
             IngestError::ban(
@@ -115,8 +116,9 @@ pub async fn handle_moderation_command(
                 ))),
             )
         })?;
-    ensure_actor_not_banned(&restriction)
-        .map_err(|e| IngestError::ban(BanRefusal::Banned, IngestError::Rejected(e)))?;
+    ensure_actor_not_banned(&restriction).map_err(|e| {
+        IngestError::ban(BanRefusal::banned(&restriction), IngestError::Rejected(e))
+    })?;
     execute_moderation_command(tenant, state, event, &actor)
         .await
         .map_err(IngestError::Rejected)
@@ -191,7 +193,7 @@ async fn handle_ban(
     state
         .db
         .ban_community_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target,
             actor,
             reason.as_deref(),
@@ -199,7 +201,8 @@ async fn handle_ban(
         )
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
-    state.invalidate_restriction_cache(tenant.community(), &target);
+    state.invalidate_restrictions(tenant);
+    state.notify_scheduled_send_wake();
 
     // Live enforcement: close open sessions for the banned principal now —
     // this pod's sockets synchronously (fenced to this community) and every
@@ -250,7 +253,7 @@ async fn handle_ban(
         info!(error = %e, "ban notice DM delivery failed (ban still enforced)");
     }
 
-    info!(target = %hex::encode(&target), "community ban applied");
+    info!(target_pubkey = %hex::encode(&target), "community ban applied");
     revoked
         .map(|_| ())
         .map_err(|e| format!("error: ban applied but live revoke incomplete: {e}"))
@@ -279,17 +282,17 @@ async fn handle_unban(
 
     let lifted = state
         .db
-        .unban_community_member(tenant.community(), &target, actor)
+        .unban_community_member(Scope::Home(tenant.community()), &target, actor)
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     if !lifted {
         return Err(invalid("member is not banned"));
     }
-    state.invalidate_restriction_cache(tenant.community(), &target);
+    state.invalidate_restrictions(tenant);
 
     insert_audit(state, tenant, actor, "unban", Some(&target), None, None).await?;
 
-    info!(target = %hex::encode(&target), "community ban lifted");
+    info!(target_pubkey = %hex::encode(&target), "community ban lifted");
     Ok(())
 }
 
@@ -320,7 +323,7 @@ async fn handle_timeout(
     state
         .db
         .timeout_community_member(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &target,
             actor,
             muted_until,
@@ -328,7 +331,7 @@ async fn handle_timeout(
         )
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
-    state.invalidate_restriction_cache(tenant.community(), &target);
+    state.invalidate_restrictions(tenant);
 
     let action_id = insert_audit(
         state,
@@ -359,7 +362,7 @@ async fn handle_timeout(
         info!(error = %e, "timeout notice DM delivery failed (timeout still enforced)");
     }
 
-    info!(target = %hex::encode(&target), "community timeout applied");
+    info!(target_pubkey = %hex::encode(&target), "community timeout applied");
     Ok(())
 }
 
@@ -386,17 +389,17 @@ async fn handle_untimeout(
 
     let cleared = state
         .db
-        .untimeout_community_member(tenant.community(), &target, actor)
+        .untimeout_community_member(Scope::Home(tenant.community()), &target, actor)
         .await
         .map_err(|e| error(format!("database error: {e}")))?;
     if !cleared {
         return Err(invalid("member is not timed out"));
     }
-    state.invalidate_restriction_cache(tenant.community(), &target);
+    state.invalidate_restrictions(tenant);
 
     insert_audit(state, tenant, actor, "untimeout", Some(&target), None, None).await?;
 
-    info!(target = %hex::encode(&target), "community timeout cleared");
+    info!(target_pubkey = %hex::encode(&target), "community timeout cleared");
     Ok(())
 }
 
@@ -454,7 +457,7 @@ pub(crate) async fn handle_resolve(
     // the signed 1984 event id (pinned contract); look the row up by it.
     let report = state
         .db
-        .get_moderation_report_by_event(tenant.community(), &report_event_id)
+        .get_moderation_report_by_event(Scope::Home(tenant.community()), &report_event_id)
         .await
         .map_err(|e| error(format!("database error: {e}")))?
         .ok_or_else(|| invalid("report not found in this community"))?;
@@ -535,7 +538,7 @@ async fn insert_audit(
     state
         .db
         .insert_moderation_action(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             NewAction {
                 actor_pubkey: actor,
                 action,
@@ -634,6 +637,7 @@ mod tests {
     fn banned_admin_cannot_reach_an_unban_command() {
         let banned = buzz_db::moderation::RestrictionState {
             banned: true,
+            own_banned: true,
             muted_until: None,
         };
         assert_eq!(
@@ -645,6 +649,7 @@ mod tests {
         // ban, so an authorized moderator can still lift it.
         let timed_out = buzz_db::moderation::RestrictionState {
             banned: false,
+            own_banned: false,
             muted_until: Some(Utc::now() + Duration::minutes(5)),
         };
         assert!(ensure_actor_not_banned(&timed_out).is_ok());

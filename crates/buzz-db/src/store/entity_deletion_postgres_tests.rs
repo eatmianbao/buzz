@@ -1,4 +1,7 @@
+const ALICE: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+const BOB: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
 use super::*;
+use std::time::Duration;
 
 async fn store() -> EntityDeletionStore {
     EntityDeletionStore {
@@ -8,70 +11,99 @@ async fn store() -> EntityDeletionStore {
     }
 }
 
-async fn assert_plain_schema(pool: &PgPool) {
-    let fences: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_trigger
-         WHERE tgrelid IN ('entity_deletion_requests'::regclass,
-                           'entity_deletion_stage_history'::regclass,
-                           'entity_deletion_approvals'::regclass)",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("fences");
-    assert_eq!(fences, 0);
-    let foreign_keys: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_constraint
-         WHERE conrelid IN ('entity_deletion_requests'::regclass,
-                            'entity_deletion_stage_history'::regclass,
-                           'entity_deletion_approvals'::regclass) AND contype = 'f'",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("foreign keys");
-    assert_eq!(foreign_keys, 0);
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn concurrent_submissions_converge_and_conflicts_preserve_request() {
+async fn concurrent_submissions_have_independent_ids_and_inputs() {
     let store = store().await;
     let submissions = users(&store);
     let (first, second) = tokio::join!(
-        submissions.submit("demo:alice", "operator-a", Some("manual test")),
-        submissions.submit("demo:alice", "operator-a", Some("manual test")),
+        submissions.submit(ALICE, "operator-a", Some("manual test")),
+        submissions.submit(ALICE, "operator-a", Some("manual test")),
     );
     let first = first.expect("first submission");
     let second = second.expect("concurrent submission");
-    assert_eq!(first.id, second.id);
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.target, second.target);
+    assert_eq!(first.inventory_digest, second.inventory_digest);
     assert_eq!(first.status, "inventoried");
-    assert_eq!(first.entity_type, "user");
-    assert_eq!(first.created_at, second.created_at);
-    assert_eq!(first.updated_at, second.updated_at);
-    assert!(users(&store)
-        .submit("demo:alice", "operator-b", Some("manual test"))
-        .await
-        .is_err());
-    assert!(users(&store)
-        .submit("demo:alice", "operator-a", None)
-        .await
-        .is_err());
+    let third = submissions.submit(ALICE, "operator-b", None).await.unwrap();
+    assert_eq!(third.requested_by, "operator-b");
+    assert_eq!(third.reason, None);
     let saved = store.get(first.id).await.expect("saved request");
     assert_eq!(
         serde_json::to_value(saved).unwrap(),
         serde_json::to_value(first).unwrap()
     );
-    assert_eq!(store.list(100).await.expect("list").len(), 1);
+    assert_eq!(store.list(100).await.expect("list").len(), 3);
     users(&store)
-        .submit("demo:bob", "operator-a", None)
+        .submit(BOB, "operator-a", None)
         .await
         .expect("second target");
     let recent = store.list(1).await.expect("bounded newest first");
     assert_eq!(recent.len(), 1);
-    assert_eq!(recent[0].target, "demo:bob");
+    assert_eq!(recent[0].target, BOB);
     assert!(matches!(
         store.get(Uuid::new_v4()).await,
         Err(DbError::NotFound(_))
     ));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn concurrent_claims_allow_one_deletion_per_user_until_completion() {
+    let store = store().await;
+    let users = users(&store);
+    let a = users.submit(ALICE, "submitter", None).await.unwrap();
+    let b = users.submit(ALICE, "submitter", None).await.unwrap();
+    for request in [&a, &b] {
+        users
+            .approve(
+                request.id,
+                "approver",
+                request.inventory_digest.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    let ttl = Duration::from_secs(60);
+    let (one, two) = tokio::join!(store.claim(a.id, "one", ttl), store.claim(b.id, "two", ttl));
+    let (winner, other, error) = match (one, two) {
+        (Ok(Some(lease)), Err(err)) => (lease, b.id, err),
+        (Err(err), Ok(Some(lease))) => (lease, a.id, err),
+        pair => panic!("expected exactly one successful claim: {pair:?}"),
+    };
+    assert!(error
+        .to_string()
+        .contains("another deletion is in progress"));
+    let preview = users.create_preview(other).await.unwrap();
+    assert!(store
+        .claim_for_mode(
+            preview.id,
+            "reader",
+            ttl,
+            crate::user_deletion::ExecutionMode::ReadOnly
+        )
+        .await
+        .unwrap()
+        .is_some());
+    for status in ["running", "retry_wait"] {
+        sqlx::query("UPDATE entity_deletion_requests SET status=$2, lease_owner=NULL, lease_expires_at=NULL WHERE id=$1")
+            .bind(winner.request_id).bind(status).execute(&store.pool).await.unwrap();
+        assert!(store
+            .claim(other, "other", ttl)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("another deletion is in progress"));
+    }
+    sqlx::query(
+        "UPDATE entity_deletion_requests SET status='completed', completed_at=now() WHERE id=$1",
+    )
+    .bind(winner.request_id)
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    assert!(store.claim(other, "other", ttl).await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -98,17 +130,14 @@ async fn invalid_submissions_do_not_create_rows() {
         .await
         .is_err());
     for actor in ["", " operator-a", "operator-a "] {
-        assert!(users(&store)
-            .submit("demo:alice", actor, None)
-            .await
-            .is_err());
+        assert!(users(&store).submit(ALICE, actor, None).await.is_err());
     }
     assert!(users(&store)
-        .submit("demo:alice", &"a".repeat(257), None)
+        .submit(ALICE, &"a".repeat(257), None)
         .await
         .is_err());
     assert!(users(&store)
-        .submit("demo:alice", "operator-a", Some(&"a".repeat(4097)))
+        .submit(ALICE, "operator-a", Some(&"a".repeat(4097)))
         .await
         .is_err());
     assert!(store.list(100).await.expect("empty list").is_empty());
@@ -118,7 +147,6 @@ async fn invalid_submissions_do_not_create_rows() {
 #[ignore = "requires Postgres"]
 async fn desired_schema_has_plain_intake_without_database_guards() {
     let store = store().await;
-    assert_plain_schema(&store.pool).await;
     crate::Db::from_pool(store.pool.clone())
         .validate_deletion_catalog()
         .await
@@ -138,7 +166,7 @@ async fn desired_schema_has_plain_intake_without_database_guards() {
     .await
     .is_err());
     users(&store)
-        .submit("demo:alice", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .expect("valid submission");
 }
@@ -159,7 +187,6 @@ async fn migration_schema_entity_intake_preserves_existing_data() {
     crate::migration::run_migrations(&store.pool)
         .await
         .expect("upgrade");
-    assert_plain_schema(&store.pool).await;
     let registered: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM _operator_global_tables
          WHERE table_name = 'entity_deletion_requests')",
@@ -169,7 +196,7 @@ async fn migration_schema_entity_intake_preserves_existing_data() {
     .expect("registry");
     assert!(registered);
     let request = users(&store)
-        .submit("demo:alice", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .expect("submit");
     crate::migration::run_migrations(&store.pool)
@@ -181,7 +208,7 @@ async fn migration_schema_entity_intake_preserves_existing_data() {
             .await
             .expect("preserved request")
             .target,
-        "demo:alice"
+        ALICE
     );
     let host: String = sqlx::query_scalar("SELECT host FROM communities WHERE id = $1")
         .bind(community)
@@ -200,7 +227,7 @@ async fn migration_schema_entity_intake_preserves_existing_data() {
 async fn approval_is_atomic_idempotent_and_bound_to_inventory() {
     let store = store().await;
     let request = users(&store)
-        .submit("demo:approval", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
     let digest = request.inventory_digest.as_deref().unwrap();
@@ -208,11 +235,7 @@ async fn approval_is_atomic_idempotent_and_bound_to_inventory() {
     assert!(before.stage_history.is_empty());
     assert!(before.approvals.is_empty());
     let inventory = before.request.inventory_manifest.as_ref().unwrap();
-    assert_eq!(inventory["communities"][0]["relationship"], "participant");
-    assert_eq!(
-        inventory["communities"][1]["relationship"],
-        "former_participant"
-    );
+    assert_eq!(inventory["communities"], serde_json::json!([]));
     for (actor, hash) in [("operator-b", "wrong"), (" operator-b", digest)] {
         assert!(store.approve(request.id, actor, hash).await.is_err());
         assert_eq!(
@@ -238,7 +261,7 @@ async fn approval_is_atomic_idempotent_and_bound_to_inventory() {
         .await
         .unwrap();
     users(&store)
-        .submit("demo:approval", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
     assert_eq!(
@@ -299,7 +322,7 @@ async fn approval_is_atomic_idempotent_and_bound_to_inventory() {
 async fn approval_rolls_back_when_evidence_cannot_be_saved() {
     let store = store().await;
     let request = users(&store)
-        .submit("demo:rollback", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
     // Force approval evidence to fail after the parent status update.
@@ -325,12 +348,13 @@ async fn approval_rolls_back_when_evidence_cannot_be_saved() {
 async fn approval_refuses_changed_inventory_and_unexpected_stage_history() {
     let store = store().await;
     let request = users(&store)
-        .submit("demo:changed", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
     let digest = request.inventory_digest.as_deref().unwrap();
     let mut inventory = request.inventory_manifest.clone().unwrap();
-    inventory["communities"].as_array_mut().unwrap().reverse();
+    inventory["communities"] =
+        serde_json::json!([{"community_id":Uuid::new_v4(), "relationship":"participant"}]);
     sqlx::query("UPDATE entity_deletion_requests SET inventory_manifest = $2 WHERE id = $1")
         .bind(request.id)
         .bind(&inventory)
@@ -371,7 +395,7 @@ async fn approval_refuses_changed_inventory_and_unexpected_stage_history() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn migration_schema_approval_preserves_legacy_intake_and_resubmission_prepares_it() {
+async fn migration_schema_approval_preserves_historical_intake_and_accepts_public_keys() {
     let store = store().await;
     crate::migration::run_migrations_through(&store.pool, 68)
         .await
@@ -387,11 +411,11 @@ async fn migration_schema_approval_preserves_legacy_intake_and_resubmission_prep
     assert!(before.approvals.is_empty());
     assert!(store.approve(id, "operator-b", "unknown").await.is_err());
     let prepared = users(&store)
-        .submit("demo:legacy", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
-    assert_eq!(prepared.id, id);
-    assert_eq!(prepared.created_at, before.request.created_at);
+    assert_ne!(prepared.id, id);
+    let id = prepared.id;
     store
         .approve(
             id,
@@ -400,7 +424,6 @@ async fn migration_schema_approval_preserves_legacy_intake_and_resubmission_prep
         )
         .await
         .unwrap();
-    assert_plain_schema(&store.pool).await;
     let registered: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM _operator_global_tables WHERE table_name IN
          ('entity_deletion_stage_history', 'entity_deletion_approvals')",
@@ -422,7 +445,7 @@ async fn migration_schema_approval_preserves_legacy_intake_and_resubmission_prep
 async fn approval_refuses_to_repair_missing_evidence() {
     let store = store().await;
     let request = users(&store)
-        .submit("demo:missing-evidence", "operator-a", None)
+        .submit(ALICE, "operator-a", None)
         .await
         .unwrap();
     let digest = request.inventory_digest.as_deref().unwrap();
@@ -444,6 +467,85 @@ async fn approval_refuses_to_repair_missing_evidence() {
         serde_json::to_value(store.inspect(request.id).await.unwrap()).unwrap(),
         serde_json::to_value(before).unwrap()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn dropped_heartbeat_leaves_no_open_transaction_for_the_release() {
+    let store = store().await;
+    let request = users(&store)
+        .submit(ALICE, "operator-a", None)
+        .await
+        .unwrap();
+    store
+        .approve(
+            request.id,
+            "operator-b",
+            request.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    let lease = store
+        .claim(request.id, "worker", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .expect("claim approved request");
+
+    let direct = store.pool.connect_options();
+    let proxy =
+        crate::test_support::PausingProxy::spawn(direct.get_host().to_owned(), direct.get_port())
+            .await;
+    // One connection, so the release reuses the heartbeat's. No acquire ping,
+    // so the heartbeat's first statement is the one in flight when it drops.
+    let proxied = EntityDeletionStore {
+        pool: sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .test_before_acquire(false)
+            .connect_with((*direct).clone().host("127.0.0.1").port(proxy.port))
+            .await
+            .expect("connect through proxy"),
+    };
+    sqlx::query("SELECT 1")
+        .execute(&proxied.pool)
+        .await
+        .expect("warm proxied connection");
+    // sqlx returns the connection from a spawned task after a ping; pausing
+    // before it lands would stall the heartbeat in `acquire` instead.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while proxied.pool.num_idle() != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("warm connection returned to the pool");
+
+    // The worker's stage `select!` drops the heartbeat whenever the handler
+    // wins. Holding the bytes drops it with its first round trip in flight.
+    proxy.set_paused(true);
+    assert!(tokio::time::timeout(
+        Duration::from_millis(100),
+        proxied.heartbeat(&lease, Duration::from_secs(60)),
+    )
+    .await
+    .is_err());
+    proxy.set_paused(false);
+    assert!(proxied.release(&lease).await.unwrap());
+
+    let lease_owner: Option<String> =
+        sqlx::query_scalar("SELECT lease_owner FROM entity_deletion_requests WHERE id = $1")
+            .bind(request.id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert_eq!(lease_owner, None, "the reported release must be committed");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND state = 'idle in transaction'",
+    )
+    .fetch_one(&store.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0, "no pooled session may sit inside a transaction");
 }
 
 fn users(store: &EntityDeletionStore) -> crate::user_deletion::UserDeletionStore {

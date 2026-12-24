@@ -2,6 +2,7 @@
 use super::testing::{build_test_attestation_with_auth_data, TEST_ROOT_CA_CERT_PEM};
 use super::{error::AppAttestError as Error, proof};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rustls_pki_types::UnixTime;
 
 const APP: &str = "TEAMID.test.compatibility";
 const TRANSCRIPT: &str = "test enrollment transcript";
@@ -19,6 +20,7 @@ fn enroll(bytes: &[u8], key_id: &str) -> Result<proof::Enrollment, Error> {
         key_id,
         TEST_ROOT_CA_CERT_PEM,
         false,
+        super::testing::now(),
     )
 }
 
@@ -126,8 +128,54 @@ fn certificate_nonce_authenticates_every_extension_byte() {
 #[test]
 fn shared_signed_certificate_constraint_corpus() {
     super::testing::compare_certificate_constraints(
-        super::certificate::verify_chain,
+        |chain, root| super::certificate::verify_chain(chain, root, UnixTime::now()),
         super::certificate::verify_nonce,
+    );
+}
+
+#[test]
+fn certificate_rejections_name_the_failed_check() {
+    use super::error::CertificateCheck as Check;
+    use super::testing::{rejected_certificate_chains, test_root_der, valid_certificate_chain};
+    let root = test_root_der();
+    // A path rejection keeps webpki's full error, whose variant names the check.
+    let path = |variant: &str| Err(variant.to_owned());
+    let is = |check: Check| Ok(Error::InvalidCertificate(check));
+    let expected = [
+        ("wrong usage", is(Check::KeyUsage { index: 0 })),
+        ("expired", path("CertExpired {")),
+        ("unknown critical", path("UnsupportedCriticalExtension")),
+        ("duplicate nonce", is(Check::Encoding { index: 0 })),
+        ("trailing", path("TrailingData(Certificate)")),
+    ];
+    let cases = rejected_certificate_chains();
+    assert_eq!(cases.len(), expected.len());
+    for ((name, chain), (expected_name, expected)) in cases.iter().zip(expected) {
+        assert_eq!(*name, expected_name);
+        let error = super::certificate::verify_chain(chain, &root, UnixTime::now()).unwrap_err();
+        match expected {
+            Ok(expected) => assert_eq!(error, expected, "{name}"),
+            Err(variant) => assert!(
+                matches!(&error, Error::InvalidCertificate(Check::Path(detail)) if detail.starts_with(&variant)),
+                "{name}: {error:?}"
+            ),
+        }
+    }
+    assert_eq!(
+        Error::InvalidCertificate(Check::Path("UnknownIssuer".into())).to_string(),
+        "invalid certificate path or structure (path rejected: UnknownIssuer)"
+    );
+    assert_eq!(
+        super::certificate::verify_chain(&[], &root, UnixTime::now()),
+        Err(Error::InvalidCertificate(Check::Chain))
+    );
+    assert_eq!(
+        super::certificate::verify_chain(
+            &valid_certificate_chain(),
+            b"not a certificate",
+            UnixTime::now()
+        ),
+        Err(Error::InvalidCertificate(Check::Root))
     );
 }
 

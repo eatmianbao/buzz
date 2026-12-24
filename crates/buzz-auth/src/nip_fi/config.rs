@@ -30,15 +30,15 @@ use std::fmt;
 use super::jwks::JwksSourceContract;
 
 /// Maximum accepted length of an `iss` or `aud` string.
-const MAX_URI_LEN: usize = 2_048;
+pub(super) const MAX_URI_LEN: usize = 2_048;
 /// Maximum accepted length of a claim name.
 const MAX_CLAIM_NAME_LEN: usize = 128;
 /// Maximum accepted length of a configured claim value (subject-class markers).
 const MAX_CLAIM_VALUE_LEN: usize = 2_048;
 /// Maximum accepted clock skew, in seconds.
-const MAX_SKEW_SECONDS: u64 = 300;
+pub(super) const MAX_SKEW_SECONDS: u64 = 300;
 /// Maximum accepted assertion age, in seconds.
-const MAX_ASSERTION_AGE_SECONDS: u64 = 86_400;
+pub(super) const MAX_ASSERTION_AGE_SECONDS: u64 = 86_400;
 
 // Normative size rules for the assertion the verifier bounds before lookup or
 // logging. They live here so they fold into `assertion_policy_id`: a change to
@@ -84,7 +84,7 @@ pub(crate) const MAX_JTI_BYTES: usize = 512;
 /// type, which requires a `nostr_owner_pubkey` claim (a valid lowercase key
 /// distinct from the asserted key); a `nip-fi+jwt` or `at+jwt` token carrying
 /// `nostr_owner_pubkey` with any value, `null` included, is rejected.
-pub(crate) const VERIFIER_CONTRACT_VERSION: u32 = 3;
+pub(crate) const VERIFIER_CONTRACT_VERSION: u32 = 4;
 
 /// The transport-contract fingerprint folded into [`TransportContractId`].
 /// **Bump on any change** to the client-attached parsing, attachment,
@@ -115,6 +115,11 @@ pub const SUBJECT_CLAIM: &str = "sub";
 pub struct AssertionPolicyId([u8; 32]);
 
 impl AssertionPolicyId {
+    /// Construct an [`AssertionPolicyId`] from a domain-separated SHA-256 digest.
+    pub(super) const fn from_digest(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The stable 32-byte policy digest.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -157,6 +162,27 @@ impl TransportContractId {
         hash_field(
             &mut hasher,
             b"no-fallback;single-field;request-attached;server-owned-context",
+        );
+        Self(hasher.finalize().into())
+    }
+
+    /// The virtual-issuer Nostr-event client-attached transport contract identity.
+    ///
+    /// Distinct from [`Self::core_client_attached`] (which covers `Bearer` JWTs
+    /// and preserves its golden digest): covers the `Nostr <standard-base64>`
+    /// carrier in [`super::CLIENT_ATTACHED_HEADER`].
+    pub fn virtual_nostr_attached() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"buzz:nip-fi:transport-contract:virtual-nostr:v1\0");
+        hasher.update(TRANSPORT_CONTRACT_VERSION.to_be_bytes());
+        hash_field(&mut hasher, super::CLIENT_ATTACHED_HEADER.as_bytes());
+        hash_field(
+            &mut hasher,
+            super::virtual_issuer::VIRTUAL_ISSUER_SCHEME.as_bytes(),
+        );
+        hash_field(
+            &mut hasher,
+            b"no-fallback;single-field;request-attached;server-owned-context;standard-base64-event",
         );
         Self(hasher.finalize().into())
     }
@@ -391,6 +417,8 @@ pub struct IssuerPolicy {
     /// transport, refresh schedule, or hard-deadline rule changes the policy
     /// ID and invalidates all prepared evidence.
     jwks_source_contract: JwksSourceContract,
+    public_profile: bool,
+    public_issuer_label: Option<String>,
     id: AssertionPolicyId,
 }
 
@@ -448,7 +476,10 @@ impl IssuerPolicy {
         // exact `iss`/`aud`/`sub` bytes select policies and form the identity
         // tuple (NIP-FI.md, "Terms and identifier classes"). The subject
         // coordinate is the fixed `sub` claim, not a configurable name.
-        if issuer.is_empty() || issuer.len() > MAX_URI_LEN {
+        if issuer.is_empty()
+            || issuer.len() > MAX_URI_LEN
+            || super::virtual_issuer::is_virtual_issuer(&issuer)
+        {
             return Err(IssuerPolicyError::InvalidIssuer);
         }
         if command_audiences.is_empty()
@@ -502,11 +533,21 @@ impl IssuerPolicy {
             maximum_assertion_age_seconds,
             maximum_status_age_seconds,
             jwks_source_contract,
+            public_profile: false,
+            public_issuer_label: None,
             // Placeholder, overwritten from the fully built policy below.
             id: AssertionPolicyId([0u8; 32]),
         };
         policy.id = derive_assertion_policy_id(&policy);
         Ok(policy)
+    }
+
+    /// Bind output-only profile policy into prepared-evidence identity.
+    pub fn with_public_profile(mut self, enabled: bool, label: Option<String>) -> Self {
+        self.public_profile = enabled;
+        self.public_issuer_label = label;
+        self.id = derive_assertion_policy_id(&self);
+        self
     }
 
     /// The policy ID an assertion verified for the community expecting
@@ -679,6 +720,8 @@ fn derive_assertion_policy_id(policy: &IssuerPolicy) -> AssertionPolicyId {
         maximum_assertion_age_seconds,
         maximum_status_age_seconds,
         jwks_source_contract,
+        public_profile,
+        public_issuer_label,
         id: _,
     } = policy;
     let mut hasher = Sha256::new();
@@ -700,6 +743,15 @@ fn derive_assertion_policy_id(policy: &IssuerPolicy) -> AssertionPolicyId {
     ] {
         hasher.update((bound as u64).to_be_bytes());
     }
+    hasher.update([u8::from(*public_profile)]);
+    hasher.update([u8::from(public_issuer_label.is_some())]);
+    hash_field(
+        &mut hasher,
+        public_issuer_label
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+    );
     hash_field(&mut hasher, issuer.as_bytes());
     hash_seq(&mut hasher, command_audiences.iter().map(String::as_bytes));
     hash_field(&mut hasher, token_class.discriminant().as_bytes());
@@ -759,7 +811,7 @@ fn derive_assertion_policy_id(policy: &IssuerPolicy) -> AssertionPolicyId {
 }
 
 /// Length-prefix one field so distinct field boundaries cannot collide.
-fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+pub(super) fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }
@@ -803,7 +855,7 @@ mod jwks_transport_identity_tests {
 
         assert_eq!(
             hex::encode(policy(contract).id().as_bytes()),
-            "29ecb98c34dc7574616d72caf1565cda35585a15f682f0d30f6c011342a555d8",
+            "41616c071239652badb7f75ea060f6ad20de4dee1af665d942b0fdee3dc32c0b",
             "public_https mode omits the mesh transport tag"
         );
     }
@@ -819,7 +871,7 @@ mod jwks_transport_identity_tests {
 
         assert_eq!(
             hex::encode(policy(contract).id().as_bytes()),
-            "da846eec66b2e084ac3557d8e5c2a3a2faf12946e965c82d2ef46f91b6fa014e",
+            "14f2cc8f50b6ce76008936321794642dfa1a79fa99150bff7f0f0479b5e7d06f",
             "mesh transport is part of policy identity"
         );
     }

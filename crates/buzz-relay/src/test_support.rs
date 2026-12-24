@@ -122,6 +122,72 @@ pub(crate) fn run_exact_test_child(test_name: &str, child_env: &str) {
     );
 }
 
+/// Loopback TCP proxy that can pause the upstream database. While paused,
+/// every session holds the bytes it receives with both sockets open; on
+/// resume the held bytes are delivered in order and the sessions carry on.
+/// A trimmed copy of buzz-db's test-only `PausingProxy`, which is private to
+/// that crate's unit tests.
+#[cfg(test)]
+pub(crate) struct PausingProxy {
+    pub(crate) port: u16,
+    paused: tokio::sync::watch::Sender<bool>,
+}
+
+#[cfg(test)]
+impl PausingProxy {
+    pub(crate) async fn spawn(upstream_host: String, upstream_port: u16) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn pump(
+            mut from: tokio::net::tcp::OwnedReadHalf,
+            mut to: tokio::net::tcp::OwnedWriteHalf,
+            mut paused: tokio::sync::watch::Receiver<bool>,
+        ) {
+            let mut buf = [0u8; 8192];
+            loop {
+                let Ok(n) = from.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                if paused.wait_for(|paused| !paused).await.is_err() {
+                    return;
+                }
+                if to.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy");
+        let port = listener.local_addr().expect("proxy addr").port();
+        let (paused, accept_paused) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(server) =
+                    tokio::net::TcpStream::connect((upstream_host.as_str(), upstream_port)).await
+                else {
+                    continue;
+                };
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                tokio::spawn(pump(client_read, server_write, accept_paused.clone()));
+                tokio::spawn(pump(server_read, client_write, accept_paused.clone()));
+            }
+        });
+        Self { port, paused }
+    }
+
+    /// Hold or release every session's bytes. A pause applies to all bytes
+    /// the proxy reads after this call returns, on any runtime thread.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.send_replace(paused);
+    }
+}
+
 /// A database handle on which only restriction-state reads fail: its
 /// `search_path` puts a schema first whose `community_bans` is a view that
 /// errors when read, so every other table resolves to `public` as normal.
@@ -150,4 +216,102 @@ pub(crate) async fn restriction_lookup_failing_db() -> (buzz_db::Db, sqlx::PgPoo
         .await
         .expect("failing restriction pool");
     (buzz_db::Db::from_pool(pool), admin, schema)
+}
+
+/// A migrated database of its own on the test server, dropped with
+/// `WITH (FORCE)` when the guard goes out of scope, including when the test
+/// panics. Bind it to a named variable for the whole test.
+pub(crate) struct ScratchDatabase {
+    admin_url: String,
+    name: String,
+    /// A handle on the scratch database.
+    pub(crate) db: buzz_db::Db,
+}
+
+impl ScratchDatabase {
+    /// Create `{prefix}_{uuid}`, connect and run every migration.
+    pub(crate) async fn migrated(prefix: &str) -> Self {
+        use sqlx::Connection as _;
+
+        let admin_url = database_url();
+        let name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+        // Build the scratch connection options first, so nothing after the
+        // CREATE below can fail before the guard owns the database.
+        let options: sqlx::postgres::PgConnectOptions = with_database(&admin_url, &name)
+            .parse()
+            .expect("scratch database url");
+        let mut admin = sqlx::PgConnection::connect(&admin_url)
+            .await
+            .expect("connect admin database");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+            .execute(&mut admin)
+            .await
+            .expect("create scratch database");
+        let _ = admin.close().await;
+        // From here the guard owns the database, so a failure below still drops it.
+        let scratch = Self {
+            db: buzz_db::Db::from_pool(sqlx::PgPool::connect_lazy_with(options)),
+            admin_url,
+            name,
+        };
+        buzz_db::migration::run_migrations(scratch.db.pool())
+            .await
+            .expect("migrate scratch database");
+        scratch
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// `url` with its database replaced by `name`. Query options such as
+/// `sslmode` are kept.
+pub(crate) fn with_database(url: &str, name: &str) -> String {
+    let mut url = url::Url::parse(url).expect("database url");
+    url.set_path(&format!("/{name}"));
+    url.into()
+}
+
+#[test]
+fn with_database_keeps_query_options() {
+    assert_eq!(
+        with_database(
+            "postgres://u:p@db.example.org:5432/buzz?sslmode=require&options=-c%20a%3D/b",
+            "scratch_1"
+        ),
+        "postgres://u:p@db.example.org:5432/scratch_1?sslmode=require&options=-c%20a%3D/b"
+    );
+}
+
+impl Drop for ScratchDatabase {
+    fn drop(&mut self) {
+        use sqlx::Connection as _;
+
+        let (url, name) = (self.admin_url.clone(), self.name.clone());
+        let cleanup = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?
+                .block_on(async {
+                    let mut connection = sqlx::PgConnection::connect(&url)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                    )))
+                    .execute(&mut connection)
+                    .await;
+                    let _ = connection.close().await;
+                    result.map(drop).map_err(|error| error.to_string())
+                })
+        })
+        .join();
+        match cleanup {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("warning: failed to drop scratch database: {error}"),
+            Err(_) => eprintln!("warning: scratch database cleanup thread panicked"),
+        }
+    }
 }

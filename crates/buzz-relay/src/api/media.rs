@@ -6,6 +6,7 @@
 //!   GET  /media/{sha256_ext}    — BUD-01 serve blob
 //!   HEAD /media/{sha256_ext}    — BUD-01 existence check
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,10 +23,13 @@ use buzz_audit::{AuditAction, NewAuditEntry};
 use buzz_auth::DenialClass;
 use buzz_core::tenant::TenantContext;
 use buzz_media::auth::BlossomStrictness;
+use buzz_media::thumbnail::{is_animated, Variant, JPEG};
+use buzz_media::variant_build::{self, Build, Start, Waited};
 use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
 };
 
+use crate::access::{AccessSlot, AuthMethod, AuthResult};
 use crate::state::AppState;
 
 /// Lightweight pre-auth upload context: tenant + route mode only.
@@ -88,7 +92,7 @@ enum UploadRouteMode {
 ///
 /// Non-Blossom errors (`blossom_denial_kind()` returns `None`) always fall
 /// through to `MediaError::into_response()` regardless of mode.
-pub(crate) struct MediaDenial(MediaError, BlossomStrictness);
+pub(crate) struct MediaDenial(pub(super) MediaError, pub(super) BlossomStrictness);
 
 impl IntoResponse for MediaDenial {
     fn into_response(self) -> Response {
@@ -110,7 +114,8 @@ impl IntoResponse for MediaDenial {
                 );
                 let mut builder = axum::http::Response::builder()
                     .status(class.http_status())
-                    .header(header::CONTENT_TYPE, class.content_type());
+                    .header(header::CONTENT_TYPE, class.content_type())
+                    .header(header::CACHE_CONTROL, "private, no-store");
                 if let Some(challenge) = class.www_authenticate() {
                     builder = builder.header("WWW-Authenticate", challenge);
                 }
@@ -119,7 +124,12 @@ impl IntoResponse for MediaDenial {
                     .expect("NIP-FI denial response is always valid");
             }
         }
-        error.into_response()
+        let mut response = error.into_response();
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+        response
     }
 }
 
@@ -263,7 +273,10 @@ async fn upload_attribution(
 
     let uploader_name = state
         .db
-        .get_user(auth.tenant.community(), &auth.auth_event.pubkey.to_bytes())
+        .get_user(
+            Scope::Home(auth.tenant.community()),
+            &auth.auth_event.pubkey.to_bytes(),
+        )
         .await
         .ok()
         .flatten()
@@ -317,6 +330,7 @@ fn serving_lease_lost(error: anyhow::Error) -> MediaError {
 #[allow(clippy::result_large_err)] // Response is the natural error type for axum closures
 pub(crate) async fn upload_blob(
     State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
     ctx: UploadContext,
     headers: HeaderMap,
     body: axum::body::Body,
@@ -331,8 +345,9 @@ pub(crate) async fn upload_blob(
     // The closure must verify the auth event against the tenant host BEFORE
     // returning the proven pubkey to the admission gate — same ordering invariant
     // as the read path. [FI-TRACE-AUTHORITY-UNIFORM]
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &headers);
     let tenant_host = ctx.tenant.host().to_owned();
+    let proof = crate::nip_fi_shadow::EnforcedProof::new(&state, &headers, "blossom");
     crate::nip_fi_shadow::observe_strict_proof(&state, &headers, "blossom", || {
         let event = extract_blossom_auth(&headers).map_err(drop)?;
         let strict = BlossomStrictness::Strict;
@@ -341,12 +356,31 @@ pub(crate) async fn upload_blob(
     })
     .await;
     let headers_clone = headers.clone();
-    let admission = match admit_nip_fi_http_on_state(&state, &headers, move || {
-        let auth_event = extract_blossom_auth(&headers_clone).map_err(|e| e.into_response())?;
+    let proof_slot = slot.clone();
+    let admission = match admit_nip_fi_http_on_state(&state, &headers, &slot, move || {
+        let reject = |e: MediaError, claimed: Option<nostr::PublicKey>| {
+            proof_slot.attempt(AuthMethod::Blossom, claimed, false);
+            proof_slot.finish(AuthResult::Failed(blossom_proof_code(&e)));
+            e.into_response()
+        };
         // Pre-body check: freshness, cardinality, and server tag. The x-tag
         // hash binding is checked after body completion.
-        buzz_media::auth::verify_blossom_auth_event(&auth_event, Some(&tenant_host), strictness)
-            .map_err(|e| e.into_response())?;
+        let auth_event = proof
+            .record(
+                extract_blossom_auth(&headers_clone)
+                    .map_err(|e| (e, None))
+                    .and_then(|auth_event| {
+                        let claimed = auth_event.pubkey;
+                        buzz_media::auth::verify_blossom_auth_event(
+                            &auth_event,
+                            Some(&tenant_host),
+                            strictness,
+                        )
+                        .map(|()| auth_event)
+                        .map_err(|e| (e, Some(claimed)))
+                    }),
+            )
+            .map_err(|(e, claimed)| reject(e, claimed))?;
         let pubkey = auth_event.pubkey;
         Ok(Nip98Proof::new(pubkey, auth_event))
     })
@@ -355,6 +389,10 @@ pub(crate) async fn upload_blob(
         Ok(a) => a,
         Err(resp) => return resp,
     };
+    // A refusal at any admission step below, or success once the
+    // concurrency permit is held.
+    admission.record(&slot, AuthMethod::Blossom);
+    slot.in_community(ctx.tenant.community());
     let token_owner = admission.token_owner();
     let auth_event = admission.into_extra();
 
@@ -364,27 +402,26 @@ pub(crate) async fn upload_blob(
     let claimed_hash = match headers.get("x-sha-256").and_then(|v| v.to_str().ok()) {
         Some(h) => h.to_owned(),
         None => {
-            return media_denial(MediaError::MissingTag("x-sha-256"), strictness).into_response()
+            slot.finish(AuthResult::Failed("missing_hash"));
+            return media_denial(MediaError::MissingTag("x-sha-256"), strictness).into_response();
         }
     };
-    if claimed_hash.len() != 64
-        || !claimed_hash
+    let hash_bound = claimed_hash.len() == 64
+        && claimed_hash
             .chars()
             .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-    {
-        return media_denial(MediaError::HashMismatch, strictness).into_response();
-    }
-    let has_matching_x = auth_event
-        .tags
-        .iter()
-        .any(|tag| tag.kind().to_string() == "x" && (tag.content() == Some(&claimed_hash)));
-    if !has_matching_x {
+        && auth_event
+            .tags
+            .iter()
+            .any(|tag| tag.kind().to_string() == "x" && (tag.content() == Some(&claimed_hash)));
+    if !hash_bound {
+        slot.finish(AuthResult::Failed("hash_mismatch"));
         return media_denial(MediaError::HashMismatch, strictness).into_response();
     }
 
     // Post-admission: relay membership gate (NIP-43).
     let auth_tag = crate::api::relay_members::extract_auth_tag_header(&headers);
-    if let Err(e) = crate::api::relay_members::enforce_relay_membership(
+    let membership = crate::api::relay_members::enforce_relay_membership(
         &state,
         &ctx.tenant,
         auth_event.pubkey.as_bytes(),
@@ -392,17 +429,19 @@ pub(crate) async fn upload_blob(
         Some(auth_event.created_at.as_secs()),
         token_owner,
     )
-    .await
-    .map(|_| ())
-    .map_err(|e| membership_denial(e, strictness))
-    {
-        return e.into_response();
+    .await;
+    if let Err(e) = slot.gate(
+        membership,
+        crate::api::relay_members::MembershipRefusal::auth_result,
+    ) {
+        return membership_denial(e, strictness).into_response();
     }
 
     // Post-admission: rate limit and concurrency permit.
     if upload_rate_limited(&state, ctx.tenant.community(), &auth_event.pubkey) {
         metrics::counter!("buzz_media_upload_rejections_total", "reason" => "rate_limit")
             .increment(1);
+        slot.finish(AuthResult::Denied(crate::access::AuthReason::QuotaExceeded));
         return MediaError::UploadRateLimitExceeded.into_response();
     }
     let upload_permit = match acquire_upload_permit(
@@ -415,8 +454,14 @@ pub(crate) async fn upload_blob(
             .increment(1);
     }) {
         Ok(p) => p,
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            slot.finish(AuthResult::Denied(
+                crate::access::AuthReason::ConcurrencyLimit,
+            ));
+            return e.into_response();
+        }
     };
+    slot.finish(AuthResult::Success);
 
     let auth = AuthenticatedUpload {
         auth_event,
@@ -449,11 +494,14 @@ async fn upload_blob_result(
     let strictness = auth.strictness;
     let attribution = upload_attribution(&state, &auth, &headers).await;
 
-    let serving_write =
-        buzz_deletion::acquire_serving_write(&state.db, auth.tenant.community(), "media_upload")
-            .await
-            .map_err(serving_write_error)
-            .map_err(|e| media_denial(e, strictness))?;
+    let serving_write = buzz_deletion::acquire_media_upload(
+        &state.db,
+        auth.tenant.community(),
+        &auth.auth_event.pubkey,
+    )
+    .await
+    .map_err(serving_write_error)
+    .map_err(|e| media_denial(e, strictness))?;
 
     if auth.route_mode == UploadRouteMode::LegacyMedia {
         metrics::counter!("buzz_media_legacy_upload_route_total").increment(1);
@@ -488,7 +536,7 @@ async fn upload_blob_result(
         .map_err(serving_lease_lost)
         .map_err(MediaDenial::from)?;
 
-    let mut descriptor = serving_write
+    let (mut descriptor, after) = serving_write
         .protect(async {
             Ok(if should_stream_as_video(&sniff) {
                 // Video path: stream body directly to disk — never fully buffered in RAM.
@@ -496,7 +544,7 @@ async fn upload_blob_result(
                     .get("content-length")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                buzz_media::process_video_upload(
+                let descriptor = buzz_media::process_video_upload(
                     &state.media_storage,
                     &state.config.media,
                     &auth.tenant,
@@ -505,7 +553,8 @@ async fn upload_blob_result(
                     content_length,
                     attribution,
                 )
-                .await?
+                .await?;
+                (descriptor, None)
             } else {
                 // Non-video path: buffer the body (bounded by the larger of the image
                 // and generic-file caps), then decide image-vs-generic by sniffed MIME.
@@ -543,7 +592,7 @@ async fn upload_blob_result(
                         .unwrap_or_else(|| "application/octet-stream".to_string());
                     return Err(MediaError::DisallowedContentType(mime));
                 } else {
-                    buzz_media::process_file_upload(
+                    let descriptor = buzz_media::process_file_upload(
                         &state.media_storage,
                         &state.config.media,
                         &auth.tenant,
@@ -551,7 +600,8 @@ async fn upload_blob_result(
                         bytes,
                         attribution,
                     )
-                    .await?
+                    .await?;
+                    (descriptor, None)
                 }
             })
         })
@@ -574,6 +624,69 @@ async fn upload_blob_result(
         // hash mismatches). Wrap through media_denial so post-body auth errors
         // get the same NIP-FI shape as pre-body ones.
         .map_err(|e| media_denial(e, strictness))?;
+
+    if state.config.media_read_mode != super::media_access::MediaReadMode::Off {
+        let mut recording_reason = "lookup_error";
+        let recording: Result<(), MediaDenial> = async {
+            // A reupload of a legacy attachment must remember that it has been
+            // published before recording new preview authority. Otherwise purging
+            // the legacy source later could resurrect uploader preview access.
+            let base = media_base_url_for_tenant(&state.config.relay_url, auth.tenant.host());
+            let ext = descriptor
+                .url
+                .rsplit('.')
+                .next()
+                .ok_or_else(|| media_denial(MediaError::Internal, strictness))?;
+            let existing = state
+                .db
+                .media_access(
+                    Scope::Community(auth.tenant.community()),
+                    &descriptor.sha256,
+                    ext,
+                    &base,
+                    auth.auth_event.pubkey.as_bytes(),
+                    false,
+                    crate::handlers::req::event_visible_to_reader,
+                )
+                .await
+                .map_err(|error| {
+                    if matches!(error, buzz_db::DbError::MediaAuthorizationCapacity) {
+                        recording_reason = "capacity";
+                    }
+                    media_denial(MediaError::AuthorizationUnavailable, strictness)
+                })?;
+            if matches!(
+                existing,
+                buzz_db::media::MediaAccess::Allowed | buzz_db::media::MediaAccess::Restricted
+            ) {
+                state
+                    .db
+                    .record_media_publications(
+                        Scope::Home(auth.tenant.community()),
+                        vec![descriptor.sha256.clone()],
+                    )
+                    .await
+                    .map_err(|_| media_denial(MediaError::AuthorizationUnavailable, strictness))?;
+            }
+            state
+                .db
+                .record_media_upload(
+                    Scope::Home(auth.tenant.community()),
+                    &descriptor.sha256,
+                    auth.auth_event.pubkey.as_bytes(),
+                )
+                .await
+                .map_err(|_| media_denial(MediaError::AuthorizationUnavailable, strictness))?;
+            Ok(())
+        }
+        .await;
+        if let Err(error) = recording {
+            metrics::counter!("buzz_media_upload_access_total", "mode" => state.config.media_read_mode.label(), "reason" => recording_reason).increment(1);
+            if state.config.media_read_mode == super::media_access::MediaReadMode::Enforce {
+                return Err(error);
+            }
+        }
+    }
 
     rewrite_descriptor_urls_for_tenant(
         &mut descriptor,
@@ -617,8 +730,51 @@ async fn upload_blob_result(
         }
     }
 
-    serving_write.finish().await.map_err(serving_lease_lost)?;
+    match after {
+        None => serving_write.finish().await.map_err(serving_lease_lost)?,
+        Some(after) => {
+            serving_write.verify().await.map_err(serving_lease_lost)?;
+            tokio::spawn(build_after_upload(
+                serving_write,
+                after,
+                descriptor.sha256.clone(),
+            ));
+        }
+    }
+    // Counted only once the upload is accepted, so a retry after a failure
+    // isn't counted twice.
+    if matches!(
+        descriptor.mime_type.as_str(),
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    ) {
+        metrics::counter!(
+            "buzz_media_upload_usage_total",
+            "usage" => buzz_media::usage::Usage::label(&auth.auth_event)
+        )
+        .increment(1);
+    }
     Ok(Json(descriptor))
+}
+
+/// Build the variant an upload's usage reads after its response, under the
+/// upload's lease: a user deletion that drains uploads waits for this write
+/// too, and losing the lease stops it.
+async fn build_after_upload(
+    serving_write: buzz_deletion::ServingWriteGuard,
+    after: buzz_media::upload::AfterUpload,
+    sha256: String,
+) {
+    let built = serving_write
+        .protect(async {
+            #[cfg(test)]
+            tests::hold_after_upload(&sha256).await;
+            after.run().await;
+        })
+        .await;
+    let finished = serving_write.finish().await;
+    if let Err(error) = built.and(finished) {
+        tracing::warn!(sha256, %error, "media serving-write lease lost after upload");
+    }
 }
 
 pub(crate) fn media_base_url_for_tenant(config_relay_url: &str, tenant_host: &str) -> String {
@@ -645,8 +801,15 @@ fn rewrite_descriptor_urls_for_tenant(
         .filter(|ext| is_safe_ext(ext))
         .unwrap_or("bin");
     descriptor.url = format!("{base}/{}.{ext}", descriptor.sha256);
-    if descriptor.thumb.is_some() {
-        descriptor.thumb = Some(format!("{base}/{}.thumb.jpg", descriptor.sha256));
+    if let Some(thumb) = &descriptor.thumb {
+        let variant = thumb
+            .rsplit('/')
+            .next()
+            .and_then(Variant::parse)
+            .map(|(_, v)| v)
+            .filter(|v| v.is_thumb())
+            .unwrap_or(JPEG);
+        descriptor.thumb = Some(format!("{base}/{}", variant.key(&descriptor.sha256)));
     }
 }
 
@@ -693,12 +856,13 @@ async fn enforce_blossom_read_membership(
     state: &AppState,
     tenant: &TenantContext,
     auth_event: &nostr::Event,
-    token_owner: Option<nostr::PublicKey>,
+    token_owner: Option<crate::nip_fi_http::TokenOwner>,
     headers: &HeaderMap,
     strictness: BlossomStrictness,
+    slot: &AccessSlot,
 ) -> Result<(), MediaDenial> {
     let auth_tag = crate::api::relay_members::extract_auth_tag_header(headers);
-    crate::api::relay_members::enforce_relay_membership(
+    let membership = crate::api::relay_members::enforce_relay_membership(
         state,
         tenant,
         auth_event.pubkey.as_bytes(),
@@ -706,13 +870,18 @@ async fn enforce_blossom_read_membership(
         Some(auth_event.created_at.as_secs()),
         token_owner,
     )
-    .await
-    .map(|_| ())
-    .map_err(|e| membership_denial(e, strictness))
+    .await;
+    slot.gate(
+        membership,
+        crate::api::relay_members::MembershipRefusal::auth_result,
+    )
+    .map_err(|e| membership_denial(e, strictness))?;
+    slot.finish(AuthResult::Success);
+    Ok(())
 }
 
 fn blob_cache_control() -> &'static str {
-    "private, max-age=31536000, immutable"
+    "private, no-store"
 }
 
 /// Whether a path-segment extension is a safe token.
@@ -732,7 +901,7 @@ pub(crate) fn is_safe_ext(ext: &str) -> bool {
 /// Accepted forms (max 3 segments):
 ///   - `{sha256}`                   — bare 64-char lowercase hex
 ///   - `{sha256}.{ext}`             — hash + extension
-///   - `{sha256}.thumb.jpg`          — hash + thumb variant (always JPEG)
+///   - `{sha256}.{variant}.{ext}`    — an image variant (see [`buzz_media::thumbnail::VARIANTS`])
 ///
 /// `{ext}` must be a safe token (see [`is_safe_ext`]); the sidecar comparison
 /// downstream enforces the actual canonical extension.
@@ -740,7 +909,7 @@ pub(crate) fn is_safe_ext(ext: &str) -> bool {
 fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
     let segments: Vec<&str> = sha256_ext.split('.').collect();
 
-    // 1–3 segments only (hash, optional thumb, optional ext)
+    // 1–3 segments only (hash, optional variant, optional ext)
     if segments.is_empty() || segments.len() > 3 {
         return Err(MediaError::NotFound);
     }
@@ -761,8 +930,7 @@ fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
             }
         }
         3 => {
-            // {hash}.thumb.jpg — thumbnails are always JPEG
-            if segments[1] != "thumb" || segments[2] != "jpg" {
+            if Variant::parse(sha256_ext).is_none() {
                 return Err(MediaError::NotFound);
             }
         }
@@ -784,7 +952,7 @@ const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 /// `sha256_ext` is either:
 ///   - `<sha256>.<ext>` — direct key (e.g. `abc123.jpg`)
 ///   - `<sha256>` — bare hash; extension resolved from sidecar
-///   - `<sha256>.thumb.jpg` — thumbnail variant
+///   - `<sha256>.<variant>.<ext>` — an image variant (see `resolve_media`)
 ///
 /// Range request behaviour (RFC 9110 §14.2):
 ///   - No `Range` header → 200 with full body
@@ -797,6 +965,7 @@ const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 #[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 pub(crate) async fn get_blob(
     State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
     Path(sha256_ext): Path<String>,
     req_headers: HeaderMap,
 ) -> Result<Response, MediaDenial> {
@@ -810,13 +979,14 @@ pub(crate) async fn get_blob(
         .next()
         .unwrap_or(&sha256_ext)
         .to_owned();
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &req_headers);
     let tenant_host = tenant.host().to_owned();
     let headers_clone = req_headers.clone();
     // NIP-FI admission with Blossom extraction as the NIP-98 closure.
     // In Enforce mode: extraction failure → NIP-FI denial bytes (MissingEvidence/
     // EvidenceRejected).  In Off mode: MediaError propagates unchanged [FI-INV-15].
     use crate::nip_fi_http::admit_nip_fi_http_on_state;
+    let proof = crate::nip_fi_shadow::EnforcedProof::new(&state, &req_headers, "blossom");
     crate::nip_fi_shadow::observe_strict_proof(&state, &req_headers, "blossom", || {
         extract_blossom_read_proof(
             &req_headers,
@@ -827,30 +997,59 @@ pub(crate) async fn get_blob(
         .map(drop)
     })
     .await;
-    let admission = match admit_nip_fi_http_on_state(&state, &req_headers, move || {
-        extract_blossom_read_proof(&headers_clone, &sha256, &tenant_host, strictness)
-            .map_err(|e| e.into_response())
+    let proof_slot = slot.clone();
+    let admission = match admit_nip_fi_http_on_state(&state, &req_headers, &slot, move || {
+        proof
+            .record(extract_blossom_read_proof(
+                &headers_clone,
+                &sha256,
+                &tenant_host,
+                strictness,
+            ))
+            .map_err(|e| {
+                proof_slot.method(AuthMethod::Blossom);
+                proof_slot.finish(AuthResult::Failed(blossom_proof_code(&e)));
+                e.into_response()
+            })
     })
     .await
     {
         Ok(a) => a,
         Err(resp) => return Ok(resp),
     };
+    admission.record(&slot, AuthMethod::Blossom);
+    slot.in_community(tenant.community());
     let token_owner = admission.token_owner();
     let auth_event = admission.into_extra();
-    // Post-admission: membership gate.
-    enforce_blossom_read_membership(
-        &state,
-        &tenant,
-        &auth_event,
-        token_owner,
-        &req_headers,
-        strictness,
-    )
-    .await?;
-    serve_blob_for_tenant(&state, &tenant, &sha256_ext, &req_headers)
-        .await
-        .map_err(MediaDenial::from)
+    let mut read = ReadSample::new(&sha256_ext);
+    let response: Result<Response, MediaDenial> = async {
+        // Post-admission: membership gate.
+        enforce_blossom_read_membership(
+            &state,
+            &tenant,
+            &auth_event,
+            token_owner,
+            &req_headers,
+            strictness,
+            &slot,
+        )
+        .await?;
+        super::media_access::enforce_read(
+            &state,
+            &tenant,
+            &sha256_ext,
+            auth_event.pubkey.as_bytes(),
+            strictness,
+        )
+        .await?;
+        serve_blob_for_tenant(&state, &tenant, &sha256_ext, &req_headers, &mut read)
+            .await
+            .map_err(MediaDenial::from)
+    }
+    .await;
+    let response = response.into_response();
+    read.count(response.status());
+    Ok(response)
 }
 
 /// Serve a validated blob from an already-authorized tenant context.
@@ -858,45 +1057,31 @@ pub(crate) async fn get_blob(
 /// This is the common byte-serving mechanism for Blossom reads and narrowly
 /// scoped internal readers. Callers must establish their own authorization
 /// before entering this function; the tenant is never derived from client input.
-pub(crate) async fn serve_blob_for_tenant(
+async fn serve_blob_for_tenant(
     state: &AppState,
     tenant: &TenantContext,
     sha256_ext: &str,
     req_headers: &HeaderMap,
+    read: &mut ReadSample,
 ) -> Result<Response, MediaError> {
     validate_media_path(sha256_ext)?;
-    let cache_control = blob_cache_control();
+    let resolved = resolve_media(state, tenant, sha256_ext, read)
+        .await?
+        .ok_or(MediaError::NotFound)?;
+    serve_resolved(state, resolved, req_headers).await
+}
 
-    // Sidecar gate FIRST — reject before any blob I/O. Storage is not authoritative.
-    let content_type = if sha256_ext.ends_with(".thumb.jpg") {
-        let parent_hash = sha256_ext.strip_suffix(".thumb.jpg").unwrap_or(sha256_ext);
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        "image/jpeg".to_string()
-    } else {
-        // For explicit paths (hash.ext), verify the requested extension matches
-        // the sidecar's canonical extension — sidecar is authoritative.
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(tenant, sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(tenant, sha256_ext.split('.').next().unwrap_or(sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound);
-            }
-        }
-        sidecar_mime
-    };
+async fn serve_resolved(
+    state: &AppState,
+    resolved: Resolved,
+    req_headers: &HeaderMap,
+) -> Result<Response, MediaError> {
+    let cache_control = blob_cache_control();
+    let Resolved {
+        key,
+        content_type,
+        size: total,
+    } = resolved;
 
     // Images and video render inline; generic files force download. This is the
     // primary defence for non-previewable types — combined with `nosniff` and
@@ -907,8 +1092,6 @@ pub(crate) async fn serve_blob_for_tenant(
     } else {
         "attachment"
     };
-
-    let key = resolve_s3_key(&state.media_storage, tenant, sha256_ext).await?;
 
     // Parse optional Range header.
     let range_header = req_headers
@@ -923,12 +1106,6 @@ pub(crate) async fn serve_blob_for_tenant(
     match single_range {
         None => {
             // Full response — 200 OK. Stream from S3 — never loads full blob into RAM.
-            let total = state
-                .media_storage
-                .head_with_metadata(&key)
-                .await?
-                .ok_or(MediaError::NotFound)?
-                .size;
             let stream = state.media_storage.get_stream(&key).await?;
             let resp = axum::response::Response::builder()
                 .status(StatusCode::OK)
@@ -945,19 +1122,13 @@ pub(crate) async fn serve_blob_for_tenant(
         }
         Some(range_str) => {
             // S3-native single-range response, capped to bound request memory.
-            let total = state
-                .media_storage
-                .head_with_metadata(&key)
-                .await?
-                .ok_or(MediaError::NotFound)?
-                .size;
-
             let parsed = parse_byte_range(&range_str, total);
             match parsed {
                 Some((start, end)) => {
                     if start >= total {
                         return axum::response::Response::builder()
                             .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                            .header(header::CACHE_CONTROL, cache_control)
                             .header(header::CONTENT_RANGE, format!("bytes */{total}"))
                             .body(axum::body::Body::empty())
                             .map_err(|_| MediaError::Internal);
@@ -985,6 +1156,7 @@ pub(crate) async fn serve_blob_for_tenant(
                 }
                 None => Ok(axum::response::Response::builder()
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CACHE_CONTROL, cache_control)
                     .header(header::CONTENT_RANGE, format!("bytes */{total}"))
                     .body(axum::body::Body::empty())
                     .map_err(|_| MediaError::Internal)?),
@@ -1041,15 +1213,20 @@ pub(crate) async fn serve_feedback_attachment(
 ) -> Result<Response, MediaError> {
     // infer needs only the leading magic bytes (webp reads through byte 11).
     const SNIFF_PREFIX_LEN: u64 = 32;
-    let key = resolve_s3_key(&state.media_storage, tenant, sha256).await?;
+    validate_media_path(sha256)?;
+    // An admin viewing a feedback attachment isn't a client loading media, so
+    // this read isn't counted.
+    let resolved = resolve_media(state, tenant, sha256, &mut ReadSample::new(sha256))
+        .await?
+        .ok_or(MediaError::NotFound)?;
     let prefix = state
         .media_storage
-        .get_range(&key, 0, SNIFF_PREFIX_LEN - 1)
+        .get_range(&resolved.key, 0, SNIFF_PREFIX_LEN - 1)
         .await
         .unwrap_or_default();
     let (content_type, disposition) = feedback_attachment_response_policy(&prefix);
 
-    let mut response = serve_blob_for_tenant(state, tenant, sha256, req_headers).await?;
+    let mut response = serve_resolved(state, resolved, req_headers).await?;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(
@@ -1111,6 +1288,7 @@ fn parse_byte_range(range: &str, total: u64) -> Option<(u64, u64)> {
 #[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 pub(crate) async fn head_blob(
     State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
     headers: HeaderMap,
     Path(sha256_ext): Path<String>,
 ) -> Result<Response, MediaDenial> {
@@ -1124,109 +1302,416 @@ pub(crate) async fn head_blob(
         .next()
         .unwrap_or(&sha256_ext)
         .to_owned();
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &headers);
     let tenant_host = tenant.host().to_owned();
     let headers_clone = headers.clone();
     use crate::nip_fi_http::admit_nip_fi_http_on_state;
+    let proof = crate::nip_fi_shadow::EnforcedProof::new(&state, &headers, "blossom");
     crate::nip_fi_shadow::observe_strict_proof(&state, &headers, "blossom", || {
         extract_blossom_read_proof(&headers, &sha256, &tenant_host, BlossomStrictness::Strict)
             .map(drop)
     })
     .await;
-    let admission = match admit_nip_fi_http_on_state(&state, &headers, move || {
-        extract_blossom_read_proof(&headers_clone, &sha256, &tenant_host, strictness)
-            .map_err(|e| e.into_response())
+    let proof_slot = slot.clone();
+    let admission = match admit_nip_fi_http_on_state(&state, &headers, &slot, move || {
+        proof
+            .record(extract_blossom_read_proof(
+                &headers_clone,
+                &sha256,
+                &tenant_host,
+                strictness,
+            ))
+            .map_err(|e| {
+                proof_slot.method(AuthMethod::Blossom);
+                proof_slot.finish(AuthResult::Failed(blossom_proof_code(&e)));
+                e.into_response()
+            })
     })
     .await
     {
         Ok(a) => a,
         Err(resp) => return Ok(resp),
     };
+    admission.record(&slot, AuthMethod::Blossom);
+    slot.in_community(tenant.community());
     let token_owner = admission.token_owner();
     let auth_event = admission.into_extra();
-    enforce_blossom_read_membership(
-        &state,
-        &tenant,
-        &auth_event,
-        token_owner,
-        &headers,
-        strictness,
-    )
-    .await?;
-    let cache_control = blob_cache_control();
+    let mut read = ReadSample::new(&sha256_ext);
+    let response: Result<Response, MediaDenial> = async {
+        enforce_blossom_read_membership(
+            &state,
+            &tenant,
+            &auth_event,
+            token_owner,
+            &headers,
+            strictness,
+            &slot,
+        )
+        .await?;
+        super::media_access::enforce_read(
+            &state,
+            &tenant,
+            &sha256_ext,
+            auth_event.pubkey.as_bytes(),
+            strictness,
+        )
+        .await?;
+        let cache_control = blob_cache_control();
 
-    // Sidecar gate FIRST — reject before any blob I/O.
-    let content_type = if sha256_ext.ends_with(".thumb.jpg") {
-        let parent_hash = sha256_ext.strip_suffix(".thumb.jpg").unwrap_or(&sha256_ext);
-        let _ = state
-            .media_storage
-            .read_sidecar_mime(&tenant, parent_hash)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        "image/jpeg".to_string()
-    } else {
-        let sidecar_mime = state
-            .media_storage
-            .read_sidecar_mime(&tenant, &sha256_ext)
-            .await
-            .ok_or(MediaError::NotFound)?;
-        if sha256_ext.contains('.') {
-            let requested_ext = sha256_ext.rsplit('.').next().unwrap_or("");
-            let sidecar = state
-                .media_storage
-                .get_sidecar(&tenant, sha256_ext.split('.').next().unwrap_or(&sha256_ext))
-                .await
-                .map_err(|_| MediaError::NotFound)?;
-            if requested_ext != sidecar.ext {
-                return Err(MediaError::NotFound.into());
+        match resolve_media(&state, &tenant, &sha256_ext, &mut read).await? {
+            Some(resolved) => {
+                let size_str = resolved.size.to_string();
+                Ok((
+                    StatusCode::OK,
+                    [
+                        ("content-type", resolved.content_type.as_str()),
+                        ("content-length", size_str.as_str()),
+                        ("accept-ranges", "bytes"),
+                        ("cache-control", cache_control),
+                    ],
+                )
+                    .into_response())
             }
+            None => Ok(StatusCode::NOT_FOUND.into_response()),
         }
-        sidecar_mime
-    };
+    }
+    .await;
+    let response = response.into_response();
+    read.count(response.status());
+    Ok(response)
+}
 
-    let key = resolve_s3_key(&state.media_storage, &tenant, &sha256_ext).await?;
-    match state.media_storage.head_with_metadata(&key).await? {
-        Some(meta) => {
-            let size_str = meta.size.to_string();
-            Ok((
-                StatusCode::OK,
-                [
-                    ("content-type", content_type.as_str()),
-                    ("content-length", size_str.as_str()),
-                    ("accept-ranges", "bytes"),
-                    ("cache-control", cache_control),
-                ],
-            )
-                .into_response())
+/// A stored object to serve for a media path.
+struct Resolved {
+    key: String,
+    content_type: String,
+    size: u64,
+}
+
+/// Find the object to serve for `sha256_ext`; `None` when it is missing.
+///
+/// Callers have already passed the tenant and access gates. The sidecar is
+/// authoritative: it must exist, and an explicit extension must match it.
+///
+/// An image variant not yet stored is built from the original
+/// (docs/media-handling.md), which also fills in variants for images uploaded
+/// before they existed. The original is served instead when it already fits
+/// the variant, or is animated and the variant keeps animations whole. A
+/// variant that can't be built is missing, never the original, so a client
+/// that asked for a small file never gets a large one.
+async fn resolve_media(
+    state: &AppState,
+    tenant: &TenantContext,
+    sha256_ext: &str,
+    sample: &mut ReadSample,
+) -> Result<Option<Resolved>, MediaError> {
+    let variant = sample.variant;
+    let read = read_media(state, tenant, sha256_ext, variant).await?;
+    sample.resolved = Some(match &read {
+        Read::Stored(_) => Resolution::Stored,
+        Read::Built(_) => Resolution::Built,
+        Read::Original(_) => Resolution::Original,
+        Read::Busy => Resolution::Busy,
+        Read::Missing => Resolution::Missing,
+    });
+    match read {
+        Read::Stored(resolved) | Read::Built(resolved) | Read::Original(resolved) => {
+            Ok(Some(resolved))
         }
-        None => Ok(StatusCode::NOT_FOUND.into_response()),
+        Read::Missing => Ok(None),
+        // Shipped clients move on to `.thumb.jpg`, then initials, only after
+        // a 404. Newer variants ask clients to retry rather than fetch the
+        // original.
+        Read::Busy if variant.is_some_and(Variant::is_thumb) => Ok(None),
+        Read::Busy => Err(MediaError::VariantBusy),
     }
 }
 
-/// Resolve the S3 key from a URL path segment.
-///
-/// - `sha256.ext`       → used as-is (already validated by `validate_media_path`)
-/// - `sha256` (no dot)  → read sidecar to get extension, return `sha256.ext`
-///
-/// Sidecar-derived extensions are validated as safe tokens to prevent
-/// object-key confusion if sidecar data is ever tampered with.
-async fn resolve_s3_key(
-    storage: &buzz_media::MediaStorage,
+/// One `buzz_media_reads_total` sample for an authenticated `/media` GET or
+/// HEAD, counted once its response status is known, so a range the original
+/// can't satisfy or a storage fetch that fails counts as an error.
+struct ReadSample {
+    variant: Option<Variant>,
+    resolved: Option<Resolution>,
+}
+
+#[derive(Clone, Copy)]
+enum Resolution {
+    Stored,
+    Built,
+    Original,
+    Busy,
+    Missing,
+}
+
+impl ReadSample {
+    fn new(sha256_ext: &str) -> Self {
+        Self {
+            variant: Variant::parse(sha256_ext).map(|(_, variant)| variant),
+            resolved: None,
+        }
+    }
+
+    fn count(self, status: StatusCode) {
+        let outcome = match self.resolved {
+            // A busy thumbnail answers 404, any other busy variant 503.
+            Some(Resolution::Busy) => "busy",
+            Some(Resolution::Stored) if status.is_success() => "stored",
+            Some(Resolution::Built) if status.is_success() => "built",
+            Some(Resolution::Original) if status.is_success() => "original",
+            _ if status == StatusCode::NOT_FOUND => "missing",
+            _ => "error",
+        };
+        metrics::counter!(
+            "buzz_media_reads_total",
+            "variant" => read_label(self.variant),
+            "outcome" => outcome
+        )
+        .increment(1);
+    }
+}
+
+/// How a media path resolved.
+enum Read {
+    /// The original, or a variant already in storage.
+    Stored(Resolved),
+    /// A variant built for this request, or by a build it waited for.
+    Built(Resolved),
+    /// A variant path answered with the original, which fits the variant or
+    /// is an animation the variant keeps whole.
+    Original(Resolved),
+    /// Every build slot was taken.
+    Busy,
+    Missing,
+}
+
+/// A fixed `variant` label: thumbnail formats apart, since only older
+/// desktops read the JPEG.
+fn read_label(variant: Option<Variant>) -> &'static str {
+    match variant {
+        None => "original",
+        Some(JPEG) => "thumb_jpg",
+        Some(variant) if variant.is_thumb() => "thumb_webp",
+        Some(variant) => variant.name,
+    }
+}
+
+async fn read_media(
+    state: &AppState,
     tenant: &TenantContext,
     sha256_ext: &str,
-) -> Result<String, MediaError> {
-    if sha256_ext.contains('.') {
-        Ok(sha256_ext.to_string())
-    } else {
-        let sidecar = storage
-            .get_sidecar(tenant, sha256_ext)
-            .await
-            .map_err(|_| MediaError::NotFound)?;
-        // Validate sidecar ext — never trust storage as authoritative for path construction
-        if !is_safe_ext(&sidecar.ext) {
+    variant: Option<Variant>,
+) -> Result<Read, MediaError> {
+    let storage = &state.media_storage;
+    let sha256 = sha256_ext.split('.').next().unwrap_or(sha256_ext);
+    let original = Original::load(storage, tenant, sha256).await?;
+    let Some(variant) = variant else {
+        if sha256_ext.contains('.') && sha256_ext != original.key {
             return Err(MediaError::NotFound);
         }
-        Ok(format!("{}.{}", sha256_ext, sidecar.ext))
+        return Ok(original
+            .resolve(storage)
+            .await?
+            .map_or(Read::Missing, Read::Stored));
+    };
+    let key = variant.key(sha256);
+    if let Some(resolved) = stored(storage, key.clone(), variant.mime).await? {
+        return Ok(Read::Stored(resolved));
+    }
+    if !original.meta.mime_type.starts_with("image/") {
+        return Ok(Read::Missing);
+    }
+    if !original.needs_build(storage, variant).await? {
+        return Ok(original
+            .resolve(storage)
+            .await?
+            .map_or(Read::Missing, Read::Original));
+    }
+    match build_variant(state, &original, variant).await {
+        Ok(true) => Ok(stored(storage, key, variant.mime)
+            .await?
+            .map_or(Read::Missing, Read::Built)),
+        Ok(false) => Ok(Read::Missing),
+        Err(MediaError::VariantBusy) => Ok(Read::Busy),
+        Err(e) => Err(e),
+    }
+}
+
+async fn stored(
+    storage: &buzz_media::MediaStorage,
+    key: String,
+    content_type: &str,
+) -> Result<Option<Resolved>, MediaError> {
+    Ok(storage
+        .head_with_metadata(&key)
+        .await?
+        .map(|head| Resolved {
+            key,
+            content_type: content_type.to_string(),
+            size: head.size,
+        }))
+}
+
+/// An uploaded original as its sidecar describes it.
+struct Original<'a> {
+    sha256: &'a str,
+    meta: buzz_media::BlobMeta,
+    key: String,
+}
+
+impl<'a> Original<'a> {
+    async fn load(
+        storage: &buzz_media::MediaStorage,
+        tenant: &TenantContext,
+        sha256: &'a str,
+    ) -> Result<Self, MediaError> {
+        let meta = storage
+            .get_sidecar(tenant, sha256)
+            .await
+            .map_err(|_| MediaError::NotFound)?;
+        // Never trust storage as authoritative for key construction.
+        if !is_safe_ext(&meta.ext) {
+            return Err(MediaError::NotFound);
+        }
+        let key = format!("{sha256}.{}", meta.ext);
+        Ok(Self { sha256, meta, key })
+    }
+
+    async fn resolve(
+        &self,
+        storage: &buzz_media::MediaStorage,
+    ) -> Result<Option<Resolved>, MediaError> {
+        stored(storage, self.key.clone(), &self.meta.mime_type).await
+    }
+
+    /// Whether `variant` differs from this original: it doesn't when the
+    /// original already fits, or is animated and the variant keeps animations
+    /// whole.
+    async fn needs_build(
+        &self,
+        storage: &buzz_media::MediaStorage,
+        variant: Variant,
+    ) -> Result<bool, MediaError> {
+        if !variant.is_thumb() && variant.fits(&self.meta.dim) {
+            return Ok(false);
+        }
+        if !variant.serves_original_for_animation() {
+            return Ok(true);
+        }
+        // Reaches a WebP's animation flag, and a PNG's `acTL` past the small
+        // chunks allowed before its image data.
+        let head = storage.get_range(&self.key, 0, 64 * 1024 - 1).await?;
+        Ok(!is_animated(&head, &self.meta.mime_type))
+    }
+}
+
+/// Build and store `variant` from `original`, or wait for the build already in
+/// progress (an upload's, or another request's). `Ok(false)` means the
+/// original is missing, over `max_image_bytes`, or failed to build;
+/// `VariantBusy` means no build slot is free, or another build of the variant
+/// is still running after the wait.
+async fn build_variant(
+    state: &AppState,
+    original: &Original<'_>,
+    variant: Variant,
+) -> Result<bool, MediaError> {
+    let max = state.config.media.max_image_bytes;
+    if !state
+        .media_storage
+        .head_with_metadata(&original.key)
+        .await?
+        .is_some_and(|head| head.size <= max)
+    {
+        return Ok(false);
+    }
+    // A build that ends without a result, such as an upload's that failed or
+    // a request's whose storage call failed, leaves the variant to be built
+    // again: once more, here.
+    for _ in 0..2 {
+        match variant_build::start(variant.key(original.sha256)) {
+            Start::Started(build) => return build_claimed(state, original, variant, build).await,
+            // Another request's build, or the upload's: its result is the file
+            // this request would build.
+            Start::InProgress(build) => match build.wait().await {
+                Waited::Stored => return Ok(true),
+                Waited::Failed => return Ok(false),
+                Waited::Abandoned => continue,
+                Waited::TimedOut => break,
+            },
+            Start::Busy => break,
+        }
+    }
+    Err(MediaError::VariantBusy)
+}
+
+/// Build `variant` under its claim, unless it was stored after this request
+/// found it missing.
+async fn build_claimed(
+    state: &AppState,
+    original: &Original<'_>,
+    variant: Variant,
+    build: Build,
+) -> Result<bool, MediaError> {
+    let started = std::time::Instant::now();
+    let (storage, config) = (Arc::clone(&state.media_storage), Arc::clone(&state.config));
+    let (sha256, meta) = (original.sha256.to_owned(), original.meta.clone());
+    let original_key = original.key.clone();
+    // Spawned at once, so the build runs on even if the request goes away, and
+    // keeps its claim and slot until the work is done.
+    let task = tokio::spawn(async move {
+        if storage.head(&variant.key(&sha256)).await? {
+            build.stored();
+            return Ok(true);
+        }
+        let body = bytes::Bytes::from(storage.get(&original_key).await?);
+        let built = if variant.is_thumb() {
+            buzz_media::upload::store_image_thumbnails(
+                &storage,
+                &config.media,
+                &sha256,
+                body,
+                &meta.mime_type,
+                &meta.ext,
+            )
+            .await
+            .map(drop)
+        } else {
+            buzz_media::upload::store_variant(&storage, &sha256, variant, body, &meta.mime_type)
+                .await
+        };
+        Ok(match built {
+            Ok(()) => {
+                buzz_media::upload::record_build(variant.name, started);
+                build.stored();
+                true
+            }
+            Err(e) => {
+                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build failed");
+                // Waiters build again after a storage failure, which may pass.
+                if !matches!(
+                    e,
+                    MediaError::StorageError(_) | MediaError::Io(_) | MediaError::Internal
+                ) {
+                    build.failed();
+                }
+                false
+            }
+        })
+    });
+    task.await.unwrap_or(Ok(false))
+}
+
+/// A fixed access-log code for a rejected Blossom proof.
+fn blossom_proof_code(e: &MediaError) -> &'static str {
+    match e {
+        MediaError::MissingAuth => "missing_auth",
+        MediaError::InvalidAuthScheme
+        | MediaError::InvalidBase64
+        | MediaError::InvalidAuthEvent => "malformed_auth",
+        MediaError::InvalidSignature => "invalid_signature",
+        MediaError::TokenExpired | MediaError::TimestampOutOfWindow => "event_expired",
+        MediaError::ServerMismatch => "server_mismatch",
+        _ => "blossom_invalid",
     }
 }
 
@@ -1260,13 +1745,11 @@ fn extract_blossom_auth(headers: &HeaderMap) -> Result<nostr::Event, MediaError>
     Ok(event)
 }
 
-/// Derive `BlossomStrictness` from the relay's NIP-FI mode.
-///
-/// Enforce applies the strict NIP-FI kind-24242 rules. Off keeps the
-/// pre-NIP-FI permissive verifier [FI-INV-15]. DenyProtected never reaches a
-/// verifier: `admit_nip_fi_http_on_state` answers 503 first.
-fn blossom_strictness_from_state(state: &AppState) -> BlossomStrictness {
-    if state.config.nip_fi.is_enforce() {
+/// Use the guarded community mode, including virtual evidence even when
+/// called directly outside the guard. Ordinary Off requests stay permissive.
+fn blossom_strictness(global: buzz_auth::NipFiMode, headers: &HeaderMap) -> BlossomStrictness {
+    use crate::nip_fi_policy::{request_mode, with_virtual_evidence};
+    if with_virtual_evidence(request_mode(global), headers).enforces() {
         BlossomStrictness::Strict
     } else {
         BlossomStrictness::Permissive
@@ -1276,17 +1759,42 @@ fn blossom_strictness_from_state(state: &AppState) -> BlossomStrictness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use axum::{
-        body::{to_bytes, Body},
-        http::{header, Request, StatusCode},
+        body::to_bytes,
+        http::{header, StatusCode},
     };
-    use nostr::{EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
-    use tower::ServiceExt;
+    use nostr::{JsonUtil, Timestamp};
     use uuid::Uuid;
 
     const VALID_HASH: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    type Held = std::collections::HashMap<String, Arc<tokio::sync::Notify>>;
+
+    /// Uploads whose variant build, after the response, waits until released.
+    static HELD_AFTER_UPLOAD: std::sync::LazyLock<std::sync::Mutex<Held>> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// Hold the variant build after `sha256`'s upload responds, until the
+    /// returned signal fires.
+    fn hold_upload_build(sha256: &str) -> Arc<tokio::sync::Notify> {
+        let release = Arc::new(tokio::sync::Notify::new());
+        HELD_AFTER_UPLOAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(sha256.to_owned(), Arc::clone(&release));
+        release
+    }
+
+    pub(super) async fn hold_after_upload(sha256: &str) {
+        let held = HELD_AFTER_UPLOAD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(sha256);
+        if let Some(release) = held {
+            release.notified().await;
+        }
+    }
 
     // ── MediaDenial response-shape tests (NIP-FI §755-773) ──────────────────
     // These tests pin the byte-exact response contract for Strict mode and
@@ -1540,7 +2048,7 @@ mod tests {
             serving_write_error(fenced),
             MediaError::CommunityWriteFenced
         ));
-        let backend = anyhow::Error::from(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
+        let backend = anyhow::Error::from(buzz_db::DbError::from(sqlx::Error::PoolTimedOut));
         assert!(matches!(
             serving_write_error(backend),
             MediaError::ServiceUnavailable
@@ -1702,216 +2210,6 @@ mod tests {
         assert!(should_stream_as_video(bytes));
     }
 
-    async fn test_state() -> Arc<AppState> {
-        let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
-        config.require_relay_membership = false;
-        config.redis_url = "redis://127.0.0.1:1".to_string();
-        config.media_uploads_per_minute = 1;
-        config.media_max_concurrent_uploads = 2;
-        config.media_max_concurrent_uploads_per_pubkey = 1;
-
-        let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
-        let db = buzz_db::Db::from_pool(pool.clone());
-        db.ensure_configured_community("relay.example")
-            .await
-            .expect("seed relay.example community for host-bound media tests");
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .expect("redis pool");
-        let pubsub = Arc::new(
-            buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
-                .await
-                .expect("pubsub manager"),
-        );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
-        let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
-            db.clone(),
-            buzz_workflow::WorkflowConfig::default(),
-        ));
-        let media_storage = buzz_media::MediaStorage::new(&config.media).expect("media storage");
-        let (state, _audit_shutdown) = AppState::new(
-            config,
-            db,
-            redis_pool,
-            audit,
-            pubsub,
-            auth,
-            search,
-            workflow_engine,
-            nostr::Keys::generate(),
-            media_storage,
-        );
-        Arc::new(state)
-    }
-
-    async fn media_get_auth_router() -> axum::Router {
-        let state = test_state().await;
-        axum::Router::new()
-            .route(
-                "/media/{sha256_ext}",
-                axum::routing::get(get_blob).head(head_blob),
-            )
-            .with_state(state)
-    }
-
-    fn media_get_auth_header(keys: &Keys, tags: Vec<Tag>) -> String {
-        let event = EventBuilder::new(Kind::from(24242), "Get media")
-            .tags(tags)
-            .sign_with_keys(keys)
-            .expect("sign get auth");
-        format!(
-            "Nostr {}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(event.as_json().as_bytes())
-        )
-    }
-
-    fn media_get_tags_for(host: &str, sha256: Option<&str>) -> Vec<Tag> {
-        let now = Timestamp::now().as_secs();
-        let expiration = (now + 55).to_string();
-        let mut tags = vec![
-            Tag::parse(["t", "get"]).expect("t tag"),
-            Tag::parse(["expiration", &expiration]).expect("expiration tag"),
-            Tag::parse(["server", host]).expect("server tag"),
-        ];
-        if let Some(sha256) = sha256 {
-            tags.push(Tag::parse(["x", sha256]).expect("x tag"));
-        }
-        tags
-    }
-
-    fn media_request(method: &str, auth: Option<String>) -> Request<Body> {
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(format!("/media/{VALID_HASH}.jpg"))
-            .header(header::HOST, "relay.example");
-        if let Some(auth) = auth {
-            builder = builder.header(header::AUTHORIZATION, auth);
-        }
-        builder.body(Body::empty()).expect("request")
-    }
-
-    #[tokio::test]
-    async fn media_reads_reject_unauthenticated_get_and_head_before_sidecar_gate() {
-        for method in ["GET", "HEAD"] {
-            let response = media_get_auth_router()
-                .await
-                .oneshot(media_request(method, None))
-                .await
-                .expect("response");
-
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
-        }
-    }
-
-    #[tokio::test]
-    async fn media_read_with_valid_server_scoped_token_reaches_sidecar_gate() {
-        let keys = Keys::generate();
-        let auth = media_get_auth_header(&keys, media_get_tags_for("relay.example", None));
-        let response = media_get_auth_router()
-            .await
-            .oneshot(media_request("GET", Some(auth)))
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn media_read_rejects_upload_verb_wrong_server_and_wrong_x() {
-        let keys = Keys::generate();
-        let now = Timestamp::now().as_secs();
-        let expiration = (now + 55).to_string();
-        let cases = [
-            vec![
-                Tag::parse(["t", "upload"]).expect("t tag"),
-                Tag::parse(["expiration", &expiration]).expect("expiration tag"),
-                Tag::parse(["server", "relay.example"]).expect("server tag"),
-            ],
-            vec![
-                Tag::parse(["t", "get"]).expect("t tag"),
-                Tag::parse(["expiration", &expiration]).expect("expiration tag"),
-                Tag::parse(["server", "evil.example"]).expect("server tag"),
-            ],
-            vec![
-                Tag::parse(["t", "get"]).expect("t tag"),
-                Tag::parse(["expiration", &expiration]).expect("expiration tag"),
-                Tag::parse(["x", &"f".repeat(64)]).expect("x tag"),
-            ],
-        ];
-
-        for tags in cases {
-            let auth = media_get_auth_header(&keys, tags);
-            let response = media_get_auth_router()
-                .await
-                .oneshot(media_request("GET", Some(auth)))
-                .await
-                .expect("response");
-
-            assert_ne!(response.status(), StatusCode::NOT_FOUND);
-            assert!(
-                response.status() == StatusCode::UNAUTHORIZED
-                    || response.status() == StatusCode::FORBIDDEN,
-                "unexpected status {}",
-                response.status()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn media_read_accepts_range_header_only_after_auth() {
-        let keys = Keys::generate();
-        let auth = media_get_auth_header(&keys, media_get_tags_for("relay.example", None));
-        let mut request = media_request("GET", Some(auth));
-        request
-            .headers_mut()
-            .insert(header::RANGE, "bytes=0-0".parse().expect("range header"));
-
-        let response = media_get_auth_router()
-            .await
-            .oneshot(request)
-            .await
-            .expect("response");
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn upload_rate_limiter_is_scoped_by_community() {
-        let state = test_state().await;
-        let pubkey = nostr::Keys::generate().public_key();
-        let community_a = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
-        let community_b = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xBBBB));
-
-        assert!(!upload_rate_limited(&state, community_a, &pubkey));
-        assert!(upload_rate_limited(&state, community_a, &pubkey));
-        assert!(
-            !upload_rate_limited(&state, community_b, &pubkey),
-            "A's exhausted upload budget must not rate-limit the same key in B"
-        );
-    }
-
-    #[tokio::test]
-    async fn upload_concurrency_limit_is_scoped_by_community() {
-        let state = test_state().await;
-        let pubkey = nostr::Keys::generate().public_key();
-        let community_a = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
-        let community_b = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xBBBB));
-
-        let permit_a =
-            acquire_upload_permit(&state, community_a, &pubkey).expect("first A upload allowed");
-        assert!(matches!(
-            acquire_upload_permit(&state, community_a, &pubkey),
-            Err(MediaError::UploadConcurrencyLimitReached)
-        ));
-        let permit_b = acquire_upload_permit(&state, community_b, &pubkey)
-            .expect("A's in-flight upload must not block B");
-
-        drop(permit_b);
-        drop(permit_a);
-    }
-
     #[test]
     fn test_validate_media_path_bare_hash() {
         assert!(validate_media_path(VALID_HASH).is_ok());
@@ -1925,11 +2223,11 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_media_path_thumb_jpg_only() {
+    fn test_validate_media_path_thumb_variants_only() {
         assert!(validate_media_path(&format!("{VALID_HASH}.thumb.jpg")).is_ok());
-        // Other thumb extensions rejected — thumbnails are always JPEG
+        assert!(validate_media_path(&format!("{VALID_HASH}.thumb.webp")).is_ok());
+        // Other thumb extensions rejected: only stored variants are served
         assert!(validate_media_path(&format!("{VALID_HASH}.thumb.png")).is_err());
-        assert!(validate_media_path(&format!("{VALID_HASH}.thumb.webp")).is_err());
     }
 
     #[test]
@@ -2032,7 +2330,7 @@ mod tests {
             uploaded: 1700000000,
             dim: Some("1x1".to_string()),
             blurhash: None,
-            thumb: Some(format!("https://primary.example/media/{hash}.thumb.jpg")),
+            thumb: Some(format!("https://primary.example/media/{hash}.thumb.webp")),
             duration: None,
         };
 
@@ -2048,7 +2346,8 @@ mod tests {
         );
         assert_eq!(
             descriptor.thumb,
-            Some(format!("https://tenant-b.example/media/{hash}.thumb.jpg"))
+            Some(format!("https://tenant-b.example/media/{hash}.thumb.webp")),
+            "the rewrite keeps the descriptor's thumbnail variant"
         );
     }
 
@@ -2114,7 +2413,7 @@ mod tests {
     // ── NIP-FI media regression tests ────────────────────────────────────────
     //
     // These postgres-backed tests prove the NIP-FI admission gate is wired into
-    // the media upload and read routes at the router level. They all require a
+    // the media upload and read routes at the router level. They require a
     // live Postgres + Redis and are tagged #[ignore = "requires Postgres"].
     //
     // Verified contract rows (NIP-FI.md rejection table):
@@ -2166,11 +2465,7 @@ mod tests {
         const TEST_ISSUER: &str = "https://issuer.example";
         const TEST_AUDIENCE: &str = "https://relay.example";
         const TEST_KID: &str = "test-key-1";
-        const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-            MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\n\
-            WZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\n\
-            zhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n\
-            -----END PRIVATE KEY-----\n";
+        const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- public ES256 test fixture
 
         /// Build an AppState with NIP-FI Enforce and a real injected P-256 verifier.
         async fn media_enforce_test_state() -> Option<Arc<AppState>> {
@@ -2195,17 +2490,16 @@ mod tests {
                 .await
                 .ok()?;
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .ok()?;
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).ok()?;
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -2282,17 +2576,16 @@ mod tests {
                 .await
                 .ok()?;
             let db = buzz_db::Db::from_pool(pool.clone());
-            let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-                .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-                .ok()?;
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).ok()?;
             let pubsub = Arc::new(
                 buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
                     .await
                     .ok()?,
             );
-            let audit = buzz_audit::AuditService::new(pool.clone());
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
-            let search = buzz_search::SearchService::new(pool.clone());
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
                 db.clone(),
                 buzz_workflow::WorkflowConfig::default(),
@@ -2339,6 +2632,31 @@ mod tests {
             if let Some(server) = server {
                 tags.push(Tag::parse(["server", server]).unwrap());
             }
+            let event = EventBuilder::new(Kind::from(24242), "Upload blob")
+                .tags(tags)
+                .sign_with_keys(keys)
+                .expect("sign blossom upload auth");
+            format!("Nostr {}", B64.encode(event.as_json().as_bytes()))
+        }
+
+        /// Upload proof whose image will be used as `usage`.
+        fn blossom_upload_auth_value_for(
+            keys: &Keys,
+            host: &str,
+            sha256_hex: &str,
+            usage: &str,
+        ) -> String {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+            use nostr::JsonUtil as _;
+            let exp = nostr::Timestamp::now().as_secs() + 55;
+            let tags = [
+                ["t", "upload"],
+                ["expiration", &exp.to_string()],
+                ["x", sha256_hex],
+                ["server", host],
+                ["usage", usage],
+            ]
+            .map(|tag| Tag::parse(tag).unwrap());
             let event = EventBuilder::new(Kind::from(24242), "Upload blob")
                 .tags(tags)
                 .sign_with_keys(keys)
@@ -2541,7 +2859,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-up-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
             (rt, state, host)
         }
@@ -2662,6 +2980,170 @@ mod tests {
             }
         }
 
+        /// Run an upload with access lines captured; return the response and
+        /// the `event=http` lines.
+        fn upload_auth_lines(
+            rt: &tokio::runtime::Runtime,
+            state: &Arc<AppState>,
+            host: &str,
+            authorization: &str,
+            assertion: Option<&str>,
+        ) -> (StatusCode, Vec<serde_json::Value>) {
+            let ((status, _, _), out) = crate::access::tests::capture(|| {
+                upload_request(rt, state, "/upload", host, &[authorization], assertion)
+            });
+            let lines = out
+                .lines()
+                .into_iter()
+                .filter(|l| l["event"] == "http")
+                .collect();
+            (status, lines)
+        }
+
+        fn assert_one_upload_line(
+            lines: &[serde_json::Value],
+            method: &str,
+            outcome: &str,
+            reason: Option<&str>,
+        ) {
+            assert_eq!(lines.len(), 1, "exactly one access line: {lines:?}");
+            let line = &lines[0];
+            assert_eq!(line["method"], method, "{line}");
+            assert_eq!(line["outcome"], outcome, "{line}");
+            assert_eq!(line["route"], "/upload", "{line}");
+            match reason {
+                Some(reason) => assert_eq!(line["reason"], reason, "{line}"),
+                None => assert!(line.get("reason").is_none(), "{line}"),
+            }
+        }
+
+        /// A banned caller's valid signed upload is refused at the membership
+        /// step: one `denied` line and no `success`.
+        #[test]
+        #[ignore = "requires Postgres"]
+        fn banned_upload_logs_one_denied_line() {
+            let (rt, state, host) = media_fixture(media_off_test_state());
+            let tenant = rt
+                .block_on(crate::tenant::bind_community(&state.db, &host))
+                .expect("bind community");
+            let keys = Keys::generate();
+            rt.block_on(
+                sqlx::query(
+                    "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+                     VALUES ($1, $2, true, $2)",
+                )
+                .bind(tenant.community().as_uuid())
+                .bind(keys.public_key().to_bytes().as_slice())
+                .execute(state.db.pool()),
+            )
+            .expect("ban");
+            let proof = blossom_upload_auth_value(&keys, &host, &sha256_hex(AUDIO_BODY));
+            let (status, lines) = upload_auth_lines(&rt, &state, &host, &proof, None);
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_one_upload_line(&lines, "blossom", "denied", Some("banned"));
+        }
+
+        /// A malformed proof alongside a valid enterprise assertion: the proof
+        /// closure writes one `failed` line and the enterprise helper adds none.
+        /// Off mode, where the helper is bypassed, also writes exactly one.
+        #[test]
+        #[ignore = "requires Postgres"]
+        fn bad_upload_proof_logs_one_failed_line() {
+            let (rt, state, host) = media_fixture(media_enforce_test_state());
+            let assertion = signed_assertion(&Keys::generate().public_key().to_hex());
+            let (status, lines) = upload_auth_lines(
+                &rt,
+                &state,
+                &host,
+                "Nostr !!!not-base64!!!",
+                Some(&assertion),
+            );
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_one_upload_line(&lines, "blossom", "failed", Some("malformed_auth"));
+            assert_eq!(lines[0]["status"], 403, "the remapped status: {}", lines[0]);
+
+            let (rt, state, host) = media_fixture(media_off_test_state());
+            let (status, lines) =
+                upload_auth_lines(&rt, &state, &host, "Nostr !!!not-base64!!!", None);
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_one_upload_line(&lines, "blossom", "failed", Some("malformed_auth"));
+            assert_eq!(lines[0]["status"], 401, "the legacy status: {}", lines[0]);
+        }
+
+        /// A malformed read proof alongside a valid enterprise assertion: GET
+        /// and HEAD each write one WARN `failed` line carrying the 403 sent.
+        #[test]
+        #[ignore = "requires Postgres"]
+        fn bad_read_proof_logs_the_status_sent() {
+            let (rt, state, host) = media_fixture(media_enforce_test_state());
+            let path = format!("/media/{}.jpg", "d".repeat(64));
+            for method in ["GET", "HEAD"] {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    "Nostr !!!bad!!!".parse().expect("valid header bytes"),
+                );
+                headers.insert(
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    format!(
+                        "Bearer {}",
+                        signed_assertion(&Keys::generate().public_key().to_hex())
+                    )
+                    .parse()
+                    .expect("valid header"),
+                );
+                let ((status, _, _), out) = crate::access::tests::capture(|| {
+                    rt.block_on(media_oneshot(
+                        Arc::clone(&state),
+                        method,
+                        &path,
+                        &host,
+                        headers,
+                        b"",
+                    ))
+                });
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+                let lines: Vec<_> = out
+                    .lines()
+                    .into_iter()
+                    .filter(|l| l["event"] == "http")
+                    .collect();
+                assert_eq!(lines.len(), 1, "{method}: {lines:?}");
+                let line = &lines[0];
+                assert_eq!(line["outcome"], "failed", "{method}: {line}");
+                assert_eq!(line["level"], "WARN", "{method}: {line}");
+                assert_eq!(line["status"], 403, "{method}: {line}");
+                assert_eq!(line["route"], "/media/{sha256_ext}", "{method}: {line}");
+                // The hash never reaches any field of the line.
+                assert!(
+                    !out.raw().contains(&"d".repeat(64)),
+                    "{method}: {}",
+                    out.raw()
+                );
+            }
+        }
+
+        /// An admitted upload logs one `success` once the concurrency permit
+        /// is held, in both modes; the later content rejection adds nothing.
+        #[test]
+        #[ignore = "requires Postgres"]
+        fn admitted_upload_logs_one_success_line() {
+            let (rt, state, host) = media_fixture(media_off_test_state());
+            let keys = Keys::generate();
+            let proof = blossom_upload_auth_value(&keys, &host, &sha256_hex(AUDIO_BODY));
+            let (status, lines) = upload_auth_lines(&rt, &state, &host, &proof, None);
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_one_upload_line(&lines, "blossom", "success", None);
+
+            let (rt, state, host) = media_fixture(media_enforce_test_state());
+            let keys = Keys::generate();
+            let assertion = signed_assertion(&keys.public_key().to_hex());
+            let proof = blossom_upload_auth_value(&keys, &host, &sha256_hex(AUDIO_BODY));
+            let (status, lines) = upload_auth_lines(&rt, &state, &host, &proof, Some(&assertion));
+            assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_one_upload_line(&lines, "nip_fi", "success", None);
+        }
+
         /// Off mode skips the cardinality gate and `HeaderMap::get` takes the
         /// first Authorization value.  A single valid proof and a
         /// valid-first/malformed-second pair both reach the exact 415; applying
@@ -2716,7 +3198,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "d".repeat(64);
@@ -2780,7 +3262,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -2850,7 +3332,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "f".repeat(64);
@@ -2914,7 +3396,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "a".repeat(64);
@@ -2981,7 +3463,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-off-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "c".repeat(64);
@@ -3136,7 +3618,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3218,7 +3700,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3285,7 +3767,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "c".repeat(64);
@@ -3308,6 +3790,7 @@ mod tests {
                 .expect("valid header"),
             );
 
+            let (guard, out) = crate::access::tests::capture_scoped();
             let (status, resp_headers, body) = rt.block_on(media_oneshot(
                 Arc::clone(&state),
                 "GET",
@@ -3316,6 +3799,17 @@ mod tests {
                 headers,
                 b"",
             ));
+            drop(guard);
+            // The rejected read proof writes exactly one access line.
+            let auth: Vec<_> = out
+                .lines()
+                .into_iter()
+                .filter(|l| l["event"] == "http")
+                .collect();
+            assert_eq!(auth.len(), 1, "{auth:?}");
+            assert_eq!(auth[0]["method"], "blossom");
+            assert_eq!(auth[0]["outcome"], "failed");
+            assert_eq!(auth[0]["route"], "/media/{sha256_ext}");
 
             assert_eq!(
                 status,
@@ -3366,7 +3860,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "e".repeat(64);
@@ -3448,7 +3942,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3505,7 +3999,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "1".repeat(64);
@@ -3576,7 +4070,7 @@ mod tests {
                 panic!("local Postgres not reachable");
             };
             let host = format!("nip-fi-media-enf-{}.local", uuid::Uuid::new_v4().simple());
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let sha256 = "2".repeat(64);
@@ -3655,7 +4149,7 @@ mod tests {
                 "nip-fi-media-enf-hdpos-{}.local",
                 uuid::Uuid::new_v4().simple()
             );
-            rt.block_on(state.db.ensure_configured_community(&host))
+            rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community");
 
             let keys = Keys::generate();
@@ -3756,7 +4250,7 @@ mod tests {
                 uuid::Uuid::new_v4().simple()
             );
             let community = rt
-                .block_on(state.db.ensure_configured_community(&host))
+                .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("ensure community")
                 .id;
 
@@ -3881,7 +4375,7 @@ mod tests {
         // Enforce selects the Strict kind-24242 verifier; Off keeps the
         // pre-NIP-FI Permissive one.  Each proof below is accepted by
         // Permissive and rejected by Strict (lifetime > 60s, or no `server`
-        // tag), so reverting `blossom_strictness_from_state` to Permissive
+        // tag), so reverting `blossom_strictness` to Permissive
         // turns the Enforce denials into the 415 the Off cases pin.
 
         fn permissive_only_upload_proofs(keys: &Keys, host: &str) -> [(String, &'static str); 2] {
@@ -3968,6 +4462,31 @@ mod tests {
                         &format!("Off {route}: {case}"),
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn virtual_media_binds_reads_to_the_signed_hash() {
+            let host = "media.example.org";
+            let proof = blossom_get_auth_value_with(&Keys::generate(), host, &"a".repeat(64), 55);
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::AUTHORIZATION, proof.parse().unwrap());
+            for mode in [NipFiMode::Off, NipFiMode::Shadow] {
+                let read = |h: &HeaderMap| {
+                    extract_blossom_read_proof(
+                        h,
+                        &"b".repeat(64),
+                        host,
+                        blossom_strictness(mode, h),
+                    )
+                };
+                assert!(read(&headers).is_ok());
+                headers.insert(
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    "Nostr assertion".parse().unwrap(),
+                );
+                assert!(matches!(read(&headers), Err(MediaError::ServerMismatch)));
+                headers.remove(buzz_auth::CLIENT_ATTACHED_HEADER);
             }
         }
 
@@ -4322,10 +4841,10 @@ mod tests {
             mutate_state(&mut state, |c| c.require_relay_membership = true);
             let keys = Keys::generate();
             let community = rt
-                .block_on(state.db.ensure_configured_community(&host))
+                .block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
                 .expect("community");
             rt.block_on(state.db.add_relay_member(
-                community.id,
+                Scope::Home(community.id),
                 &keys.public_key().to_hex(),
                 "member",
                 None,
@@ -4413,6 +4932,892 @@ mod tests {
                     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
                         .execute(&admin),
                 );
+            }
+        }
+
+        // ── Host-bound media reads and per-community upload limits ─────────────
+        //
+        // `test_state` seeds the relay.example community, so these need Postgres
+        // too. Its Redis URL is unreachable on purpose: none of them use Redis.
+
+        async fn test_state() -> Arc<AppState> {
+            let mut config = crate::config::Config::for_test(); // [FI-TRACE-ENV-RACE]
+            config.database_url = crate::test_support::database_url();
+            config.require_relay_membership = false;
+            config.redis_url = "redis://127.0.0.1:1".to_string();
+            config.media_uploads_per_minute = 1;
+            config.media_max_concurrent_uploads = 2;
+            config.media_max_concurrent_uploads_per_pubkey = 1;
+
+            let pool = sqlx::PgPool::connect_lazy(&config.database_url).expect("lazy pg pool");
+            let db = buzz_db::Db::from_pool(pool.clone());
+            db.ensure_configured_community(Scope::Fleet, "relay.example")
+                .await
+                .expect("seed relay.example community for host-bound media tests");
+            let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
+            let pubsub = Arc::new(
+                buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+                    .await
+                    .expect("pubsub manager"),
+            );
+            let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+            let auth = buzz_auth::AuthService::new();
+            let search =
+                buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
+            let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
+                db.clone(),
+                buzz_workflow::WorkflowConfig::default(),
+            ));
+            let media_storage =
+                buzz_media::MediaStorage::new(&config.media).expect("media storage");
+            let (state, _audit_shutdown) = AppState::new(
+                config,
+                db,
+                redis_pool,
+                audit,
+                pubsub,
+                auth,
+                search,
+                workflow_engine,
+                nostr::Keys::generate(),
+                media_storage,
+            );
+            Arc::new(state)
+        }
+
+        async fn media_get_auth_router() -> axum::Router {
+            let state = test_state().await;
+            axum::Router::new()
+                .route(
+                    "/media/{sha256_ext}",
+                    axum::routing::get(get_blob).head(head_blob),
+                )
+                .with_state(state)
+        }
+
+        fn media_get_auth_header(keys: &Keys, tags: Vec<Tag>) -> String {
+            let event = EventBuilder::new(Kind::from(24242), "Get media")
+                .tags(tags)
+                .sign_with_keys(keys)
+                .expect("sign get auth");
+            format!(
+                "Nostr {}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(event.as_json().as_bytes())
+            )
+        }
+
+        fn media_get_tags_for(host: &str, sha256: Option<&str>) -> Vec<Tag> {
+            let now = Timestamp::now().as_secs();
+            let expiration = (now + 55).to_string();
+            let mut tags = vec![
+                Tag::parse(["t", "get"]).expect("t tag"),
+                Tag::parse(["expiration", &expiration]).expect("expiration tag"),
+                Tag::parse(["server", host]).expect("server tag"),
+            ];
+            if let Some(sha256) = sha256 {
+                tags.push(Tag::parse(["x", sha256]).expect("x tag"));
+            }
+            tags
+        }
+
+        fn media_request(method: &str, auth: Option<String>) -> Request<Body> {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(format!("/media/{VALID_HASH}.jpg"))
+                .header(header::HOST, "relay.example");
+            if let Some(auth) = auth {
+                builder = builder.header(header::AUTHORIZATION, auth);
+            }
+            builder.body(Body::empty()).expect("request")
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn media_reads_reject_unauthenticated_get_and_head_before_sidecar_gate() {
+            for method in ["GET", "HEAD"] {
+                let response = media_get_auth_router()
+                    .await
+                    .oneshot(media_request(method, None))
+                    .await
+                    .expect("response");
+
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn media_read_with_valid_server_scoped_token_reaches_sidecar_gate() {
+            let keys = Keys::generate();
+            let auth = media_get_auth_header(&keys, media_get_tags_for("relay.example", None));
+            let response = media_get_auth_router()
+                .await
+                .oneshot(media_request("GET", Some(auth)))
+                .await
+                .expect("response");
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn media_read_rejects_upload_verb_wrong_server_and_wrong_x() {
+            let keys = Keys::generate();
+            let now = Timestamp::now().as_secs();
+            let expiration = (now + 55).to_string();
+            let cases = [
+                vec![
+                    Tag::parse(["t", "upload"]).expect("t tag"),
+                    Tag::parse(["expiration", &expiration]).expect("expiration tag"),
+                    Tag::parse(["server", "relay.example"]).expect("server tag"),
+                ],
+                vec![
+                    Tag::parse(["t", "get"]).expect("t tag"),
+                    Tag::parse(["expiration", &expiration]).expect("expiration tag"),
+                    Tag::parse(["server", "evil.example"]).expect("server tag"),
+                ],
+                vec![
+                    Tag::parse(["t", "get"]).expect("t tag"),
+                    Tag::parse(["expiration", &expiration]).expect("expiration tag"),
+                    Tag::parse(["x", &"f".repeat(64)]).expect("x tag"),
+                ],
+            ];
+
+            for tags in cases {
+                let auth = media_get_auth_header(&keys, tags);
+                let response = media_get_auth_router()
+                    .await
+                    .oneshot(media_request("GET", Some(auth)))
+                    .await
+                    .expect("response");
+
+                assert_ne!(response.status(), StatusCode::NOT_FOUND);
+                assert!(
+                    response.status() == StatusCode::UNAUTHORIZED
+                        || response.status() == StatusCode::FORBIDDEN,
+                    "unexpected status {}",
+                    response.status()
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn media_read_accepts_range_header_only_after_auth() {
+            let keys = Keys::generate();
+            let auth = media_get_auth_header(&keys, media_get_tags_for("relay.example", None));
+            let mut request = media_request("GET", Some(auth));
+            request
+                .headers_mut()
+                .insert(header::RANGE, "bytes=0-0".parse().expect("range header"));
+
+            let response = media_get_auth_router()
+                .await
+                .oneshot(request)
+                .await
+                .expect("response");
+
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn upload_rate_limiter_is_scoped_by_community() {
+            let state = test_state().await;
+            let pubkey = nostr::Keys::generate().public_key();
+            let community_a = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
+            let community_b = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xBBBB));
+
+            assert!(!upload_rate_limited(&state, community_a, &pubkey));
+            assert!(upload_rate_limited(&state, community_a, &pubkey));
+            assert!(
+                !upload_rate_limited(&state, community_b, &pubkey),
+                "A's exhausted upload budget must not rate-limit the same key in B"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn upload_concurrency_limit_is_scoped_by_community() {
+            let state = test_state().await;
+            let pubkey = nostr::Keys::generate().public_key();
+            let community_a = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
+            let community_b = buzz_core::CommunityId::from_uuid(Uuid::from_u128(0xBBBB));
+
+            let permit_a = acquire_upload_permit(&state, community_a, &pubkey)
+                .expect("first A upload allowed");
+            assert!(matches!(
+                acquire_upload_permit(&state, community_a, &pubkey),
+                Err(MediaError::UploadConcurrencyLimitReached)
+            ));
+            let permit_b = acquire_upload_permit(&state, community_b, &pubkey)
+                .expect("A's in-flight upload must not block B");
+
+            drop(permit_b);
+            drop(permit_a);
+        }
+
+        /// Thumbnail regeneration needs real object storage, so these also
+        /// need MinIO. They share one image and the process-wide regeneration
+        /// permits, so they run one at a time.
+        mod external_infra_minio_tests {
+            use super::*;
+
+            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+            /// A valid 4x4 PNG with no ancillary chunks.
+            const PNG: &[u8] = &[
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00,
+                0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9c, 0x63, 0x38, 0x21, 0x27, 0x07, 0x47, 0x0c, 0xc4, 0x71, 0x00, 0xb1, 0x63, 0x10,
+                0x41, 0x3b, 0x4b, 0x63, 0x82, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+                0x42, 0x60, 0x82,
+            ];
+
+            /// A valid all-black grayscale PNG of the given size.
+            fn blank_png(width: u32, height: u32) -> Vec<u8> {
+                use std::io::Write;
+                let chunk = |png: &mut Vec<u8>, kind: &[u8], data: &[u8]| {
+                    let mut crc = flate2::Crc::new();
+                    crc.update(kind);
+                    crc.update(data);
+                    png.extend((data.len() as u32).to_be_bytes());
+                    png.extend(kind);
+                    png.extend(data);
+                    png.extend(crc.sum().to_be_bytes());
+                };
+                let mut ihdr = [width.to_be_bytes(), height.to_be_bytes()].concat();
+                ihdr.extend([8, 0, 0, 0, 0]);
+                let mut pixels =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                pixels
+                    .write_all(&vec![0; (width as usize + 1) * height as usize])
+                    .expect("compress");
+                let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+                chunk(&mut png, b"IHDR", &ihdr);
+                chunk(&mut png, b"IDAT", &pixels.finish().expect("compress"));
+                chunk(&mut png, b"IEND", &[]);
+                png
+            }
+
+            struct Fixture {
+                rt: tokio::runtime::Runtime,
+                state: Arc<AppState>,
+                host: String,
+                sha: String,
+            }
+
+            impl Fixture {
+                /// Upload [`PNG`] through the real route, apply `configure`, and delete its thumbnails.
+                fn new(configure: impl FnOnce(&mut crate::config::Config)) -> Self {
+                    let (rt, mut state, host) = media_fixture(media_off_test_state());
+                    let sha = sha256_hex(PNG);
+                    let proof = blossom_upload_auth_value(&Keys::generate(), &host, &sha);
+                    let (status, _, body) = upload_request_with(
+                        &rt,
+                        &state,
+                        "/media/upload",
+                        &host,
+                        (Some(&sha), PNG),
+                        &[&proof],
+                        None,
+                    );
+                    assert_eq!(status, StatusCode::OK, "upload: {body:?}");
+                    mutate_state(&mut state, configure);
+                    let fixture = Self {
+                        rt,
+                        state,
+                        host,
+                        sha,
+                    };
+                    fixture.delete_thumbs();
+                    fixture
+                }
+
+                /// Switch to `bytes`, stored under their own hash with a sidecar
+                /// but without the upload route's validation or thumbnails.
+                fn with_blob(self, bytes: &[u8], ext: &str, mime: &str) -> Self {
+                    let sha = sha256_hex(bytes);
+                    self.rt.block_on(async {
+                        let tenant = crate::tenant::bind_community(&self.state.db, &self.host)
+                            .await
+                            .expect("bind community");
+                        let storage = &self.state.media_storage;
+                        storage
+                            .put(&format!("{sha}.{ext}"), bytes, mime)
+                            .await
+                            .expect("put blob");
+                        let meta = buzz_media::BlobMeta {
+                            ext: ext.into(),
+                            mime_type: mime.into(),
+                            size: bytes.len() as u64,
+                            ..Default::default()
+                        };
+                        storage
+                            .put_sidecar(&tenant, &sha, &meta)
+                            .await
+                            .expect("put sidecar");
+                    });
+                    Self { sha, ..self }
+                }
+
+                fn thumb_key(&self, ext: &str) -> String {
+                    format!("{}.thumb.{ext}", self.sha)
+                }
+
+                fn delete_thumbs(&self) {
+                    for ext in ["webp", "jpg"] {
+                        self.rt
+                            .block_on(self.state.media_storage.delete(&self.thumb_key(ext)))
+                            .expect("delete thumbnail");
+                    }
+                }
+
+                fn stored(&self, key: &str) -> bool {
+                    self.rt
+                        .block_on(self.state.media_storage.head(key))
+                        .expect("head")
+                }
+
+                /// Read `{sha}.{variant}`, e.g. `thumb.webp`.
+                fn read(
+                    &self,
+                    method: &str,
+                    variant: &str,
+                ) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+                    self.read_with(method, &self.sha, variant, None)
+                }
+
+                /// Read `{sha}.{variant}` with a read proof for `sha`, and `range`.
+                fn read_with(
+                    &self,
+                    method: &str,
+                    sha: &str,
+                    variant: &str,
+                    range: Option<&str>,
+                ) -> (StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+                    let mut headers = axum::http::HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::AUTHORIZATION,
+                        blossom_get_auth_value(&Keys::generate(), &self.host, sha)
+                            .parse()
+                            .expect("valid header"),
+                    );
+                    if let Some(range) = range {
+                        headers.insert(
+                            axum::http::header::RANGE,
+                            range.parse().expect("valid header"),
+                        );
+                    }
+                    self.rt.block_on(media_oneshot(
+                        Arc::clone(&self.state),
+                        method,
+                        &format!("/media/{sha}.{variant}"),
+                        &self.host,
+                        headers,
+                        b"",
+                    ))
+                }
+            }
+
+            /// A thumbnail variant missing from storage while its image original
+            /// exists is rebuilt and served, by GET and by HEAD, for each variant.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn missing_thumbnail_is_regenerated_from_image_original() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                for (method, ext, mime) in [
+                    ("GET", "webp", "image/webp"),
+                    ("GET", "jpg", "image/jpeg"),
+                    ("HEAD", "webp", "image/webp"),
+                    ("HEAD", "jpg", "image/jpeg"),
+                ] {
+                    f.delete_thumbs();
+                    let (status, headers, body) = f.read(method, &format!("thumb.{ext}"));
+                    assert_eq!(status, StatusCode::OK, "{method} {ext}: {body:?}");
+                    assert_eq!(headers["content-type"], mime, "{method} {ext}");
+                    if method == "GET" {
+                        assert!(!body.is_empty(), "{ext} body");
+                    }
+                    for ext in ["webp", "jpg"] {
+                        assert!(f.stored(&f.thumb_key(ext)), "{method} {ext}: {ext} stored");
+                    }
+                }
+            }
+
+            /// Each `name` series in `recorder`, as its labels' values in `labels`
+            /// order, with its counter value or histogram sample count.
+            fn series(
+                snapshotter: &metrics_util::debugging::Snapshotter,
+                name: &str,
+                labels: &[&str],
+            ) -> Vec<(Vec<String>, u64)> {
+                use metrics_util::debugging::DebugValue;
+                let mut series: Vec<_> = snapshotter
+                    .snapshot()
+                    .into_vec()
+                    .into_iter()
+                    .filter(|(key, ..)| key.key().name() == name)
+                    .map(|(key, _, _, value)| {
+                        let key = key.key();
+                        let values = labels
+                            .iter()
+                            .map(|&label| {
+                                let value = key.labels().find(|l| l.key() == label);
+                                value.unwrap().value().to_owned()
+                            })
+                            .collect();
+                        let n = match value {
+                            DebugValue::Counter(n) => n,
+                            DebugValue::Histogram(samples) => samples.len() as u64,
+                            DebugValue::Gauge(_) => unreachable!(),
+                        };
+                        (values, n)
+                    })
+                    .collect();
+                series.sort();
+                series
+            }
+
+            /// Every read counts once under its variant and how it was answered,
+            /// including a range the original can't satisfy and a sidecar the
+            /// media access gate finds missing.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn reads_are_counted_by_variant_and_outcome() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let enforced = Fixture::new(|config| {
+                    config.media_read_mode = crate::api::media_access::MediaReadMode::Enforce;
+                });
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    for (variant, want) in [
+                        ("png", StatusCode::OK),
+                        ("jpg", StatusCode::NOT_FOUND),
+                        ("thumb.jpg", StatusCode::OK),
+                        ("thumb.jpg", StatusCode::OK),
+                        ("medium.webp", StatusCode::OK),
+                    ] {
+                        assert_eq!(f.read("GET", variant).0, want, "{variant}");
+                    }
+                    // Sniffing a feedback attachment before serving it is one read.
+                    let tenant =
+                        f.rt.block_on(crate::tenant::bind_community(&f.state.db, &f.host))
+                            .expect("bind community");
+                    let feedback = f.rt.block_on(serve_feedback_attachment(
+                        &f.state,
+                        &tenant,
+                        &f.sha,
+                        &axum::http::HeaderMap::new(),
+                    ));
+                    assert_eq!(feedback.expect("feedback").status(), StatusCode::OK);
+                    let past_end = format!("bytes={}-", PNG.len());
+                    assert_eq!(
+                        f.read_with("GET", &f.sha, "png", Some(&past_end)).0,
+                        StatusCode::RANGE_NOT_SATISFIABLE
+                    );
+                    let unknown = sha256_hex(b"never uploaded");
+                    assert_eq!(
+                        enforced.read_with("GET", &unknown, "png", None).0,
+                        StatusCode::NOT_FOUND
+                    );
+                    f.delete_thumbs();
+                    let _slots = buzz_media::variant_build::VARIANT_BUILDS
+                        .try_acquire_many(2)
+                        .expect("both build slots");
+                    assert_eq!(f.read("GET", "thumb.webp").0, StatusCode::NOT_FOUND);
+                });
+                let want = [
+                    ("medium", "original", 1),
+                    ("original", "error", 1),
+                    ("original", "missing", 2),
+                    ("original", "stored", 1),
+                    ("thumb_jpg", "built", 1),
+                    ("thumb_jpg", "stored", 1),
+                    ("thumb_webp", "busy", 1),
+                ]
+                .map(|(variant, outcome, n)| (vec![variant.to_owned(), outcome.to_owned()], n));
+                assert_eq!(
+                    series(
+                        &snapshotter,
+                        "buzz_media_reads_total",
+                        &["variant", "outcome"]
+                    ),
+                    want
+                );
+            }
+
+            /// A HEAD and a satisfiable range of the stored original each count
+            /// one stored read and build nothing.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn head_and_range_reads_of_the_original_count_once() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    assert_eq!(f.read("HEAD", "png").0, StatusCode::OK);
+                    assert_eq!(
+                        f.read_with("GET", &f.sha, "png", Some("bytes=0-7")).0,
+                        StatusCode::PARTIAL_CONTENT
+                    );
+                });
+                assert_eq!(
+                    series(
+                        &snapshotter,
+                        "buzz_media_reads_total",
+                        &["variant", "outcome"]
+                    ),
+                    [(vec!["original".to_owned(), "stored".to_owned()], 2)]
+                );
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    []
+                );
+            }
+
+            /// An accepted image upload counts once under its usage; other
+            /// files aren't counted. Strict NIP-FI admits the `usage` tag.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn accepted_image_uploads_are_counted_by_usage() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let (strict_rt, strict, strict_host) = media_fixture(media_enforce_test_state());
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    for body in [blank_png(64, 3), b"plain text notes".to_vec()] {
+                        let sha = sha256_hex(&body);
+                        let proof = blossom_upload_auth_value(&Keys::generate(), &f.host, &sha);
+                        let (status, _, response) = upload_request_with(
+                            &f.rt,
+                            &f.state,
+                            "/upload",
+                            &f.host,
+                            (Some(&sha), &body),
+                            &[&proof],
+                            None,
+                        );
+                        assert_eq!(status, StatusCode::OK, "upload: {response:?}");
+                    }
+                    let keys = Keys::generate();
+                    let body = blank_png(64, 5);
+                    let sha = sha256_hex(&body);
+                    let proof = blossom_upload_auth_value_for(&keys, &strict_host, &sha, "emoji");
+                    let assertion = signed_assertion(&keys.public_key().to_hex());
+                    let (status, _, response) = upload_request_with(
+                        &strict_rt,
+                        &strict,
+                        "/upload",
+                        &strict_host,
+                        (Some(&sha), &body),
+                        &[&proof],
+                        Some(&assertion),
+                    );
+                    assert_eq!(status, StatusCode::OK, "strict upload: {response:?}");
+                });
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_upload_usage_total", &["usage"]),
+                    [(vec!["emoji".to_owned()], 1), (vec!["none".to_owned()], 1)]
+                );
+            }
+
+            /// The upload pass and a variant built on request each record one
+            /// sample, under `upload` and the variant's name.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn builds_are_timed_by_build() {
+                use metrics_util::debugging::DebuggingRecorder;
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let photo = blank_png(1_300, 2);
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_300, 1), "png", "image/png");
+                let storage = &f.state.media_storage;
+                let photo_sha = sha256_hex(&photo);
+                // Neither may be answered from storage by an earlier run.
+                for key in [format!("{photo_sha}.png"), format!("{}.medium.webp", f.sha)] {
+                    f.rt.block_on(storage.delete(&key)).expect("delete");
+                }
+                let recorder = DebuggingRecorder::new();
+                let snapshotter = recorder.snapshotter();
+                metrics::with_local_recorder(&recorder, || {
+                    let proof = blossom_upload_auth_value(&Keys::generate(), &f.host, &photo_sha);
+                    let (status, _, body) = upload_request_with(
+                        &f.rt,
+                        &f.state,
+                        "/media/upload",
+                        &f.host,
+                        (Some(&photo_sha), &photo),
+                        &[&proof],
+                        None,
+                    );
+                    assert_eq!(status, StatusCode::OK, "upload: {body:?}");
+                    assert_eq!(f.read("GET", "medium.webp").0, StatusCode::OK);
+                });
+                let want =
+                    [("medium", 1), ("upload", 1)].map(|(build, n)| (vec![build.to_owned()], n));
+                assert_eq!(
+                    series(&snapshotter, "buzz_media_build_seconds", &["build"]),
+                    want
+                );
+            }
+
+            /// A request for a variant that is already being built, by an upload
+            /// or another request, waits for that build instead of starting its
+            /// own: it serves what the build stored, 404 if the original can't
+            /// make the variant, and builds it itself if the build ended without a
+            /// result.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_variant_being_built_is_waited_for_not_built_again() {
+                use buzz_media::variant_build::{start, Start};
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(310, 300), "png", "image/png");
+                let key = format!("{}.emoji.webp", f.sha);
+                for end in ["failed", "stored", "abandoned"] {
+                    f.rt.block_on(f.state.media_storage.delete(&key))
+                        .expect("delete variant");
+                    let Start::Started(build) = start(key.clone()) else {
+                        panic!("nothing else builds {key}");
+                    };
+                    let (config, built) = (f.state.config.media.clone(), key.clone());
+                    // Long enough for the request to find the variant missing.
+                    let elsewhere = std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        match end {
+                            "failed" => build.failed(),
+                            "stored" => {
+                                let storage =
+                                    buzz_media::MediaStorage::new(&config).expect("storage");
+                                tokio::runtime::Runtime::new()
+                                    .expect("runtime")
+                                    .block_on(storage.put(&built, b"built elsewhere", "image/webp"))
+                                    .expect("put variant");
+                                build.stored();
+                            }
+                            _ => drop(build),
+                        }
+                    });
+                    let (status, _, body) = f.read("GET", "emoji.webp");
+                    elsewhere.join().expect("build thread");
+                    match end {
+                        "failed" => {
+                            assert_eq!(status, StatusCode::NOT_FOUND, "{end}: {body:?}");
+                            assert!(!f.stored(&key), "{end}: the waiting request built it");
+                        }
+                        "stored" => {
+                            assert_eq!(status, StatusCode::OK, "{end}: {body:?}");
+                            assert_eq!(&body[..], b"built elsewhere");
+                        }
+                        _ => {
+                            assert_eq!(status, StatusCode::OK, "{end}: {body:?}");
+                            assert_ne!(&body[..], b"built elsewhere");
+                            assert!(f.stored(&key), "{end}: the waiting request built it");
+                        }
+                    }
+                }
+            }
+
+            /// A variant stored between a request's miss and its claim, as when an
+            /// upload's build finishes in that window, is served without being
+            /// built again.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_variant_stored_after_the_miss_is_not_built_again() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_300, 2), "png", "image/png");
+                let storage = &f.state.media_storage;
+                let key = format!("{}.medium.webp", f.sha);
+                let built = f.rt.block_on(async {
+                    storage
+                        .put(&key, b"built by the upload", "image/webp")
+                        .await
+                        .expect("put variant");
+                    let tenant = crate::tenant::bind_community(&f.state.db, &f.host)
+                        .await
+                        .expect("bind community");
+                    let original = Original::load(storage, &tenant, &f.sha)
+                        .await
+                        .expect("original");
+                    build_variant(&f.state, &original, buzz_media::thumbnail::MEDIUM).await
+                });
+                assert!(matches!(built, Ok(true)), "{built:?}");
+                assert_eq!(
+                    f.rt.block_on(storage.get(&key)).expect("get variant"),
+                    b"built by the upload"
+                );
+            }
+
+            /// A request that goes away once it has claimed a variant's build
+            /// still stores the variant, for the requests waiting on it.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn a_build_outlives_the_request_that_started_it() {
+                use buzz_media::variant_build::{start, Start, Waited};
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(1_400, 3), "png", "image/png");
+                let key = format!("{}.medium.webp", f.sha);
+                f.rt.block_on(f.state.media_storage.delete(&key))
+                    .expect("delete variant");
+                let waited = f.rt.block_on(async {
+                    let (state, sha) = (Arc::clone(&f.state), f.sha.clone());
+                    let tenant = crate::tenant::bind_community(&state.db, &f.host)
+                        .await
+                        .expect("bind community");
+                    let reader = tokio::spawn(async move {
+                        let original = Original::load(&state.media_storage, &tenant, &sha).await?;
+                        build_variant(&state, &original, buzz_media::thumbnail::MEDIUM).await
+                    });
+                    loop {
+                        match start(key.clone()) {
+                            Start::InProgress(waiting) => {
+                                reader.abort();
+                                return waiting.wait().await;
+                            }
+                            // The reader hasn't claimed it yet.
+                            Start::Started(ours) => drop(ours),
+                            Start::Busy => panic!("every build slot is taken"),
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                });
+                assert_eq!(waited, Waited::Stored);
+                assert!(f.stored(&key));
+            }
+
+            /// An upload keeps its lease until the variant its usage reads is
+            /// stored after the response, so a user deletion draining uploads
+            /// waits for that write too.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn an_upload_keeps_its_lease_until_its_variant_is_stored() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let f = Fixture::new(|_| {});
+                let photo = blank_png(1_500, 4);
+                let sha = sha256_hex(&photo);
+                let key = format!("{sha}.medium.webp");
+                f.rt.block_on(f.state.media_storage.delete(&key))
+                    .expect("delete variant");
+                let keys = Keys::generate();
+                let active = |f: &Fixture| -> i64 {
+                    let store = buzz_deletion::store(&f.state.db);
+                    let (uploads, _) = f
+                        .rt
+                        .block_on(store.user_media_upload_activity(&keys.public_key().to_hex()))
+                        .expect("upload activity");
+                    uploads.iter().map(|community| community.active).sum()
+                };
+                let release = hold_upload_build(&sha);
+                let proof = blossom_upload_auth_value_for(&keys, &f.host, &sha, "attachment");
+                let (status, _, body) = upload_request_with(
+                    &f.rt,
+                    &f.state,
+                    "/upload",
+                    &f.host,
+                    (Some(&sha), &photo),
+                    &[&proof],
+                    None,
+                );
+                assert_eq!(status, StatusCode::OK, "upload: {body:?}");
+                // Lets the build run up to its hold.
+                f.rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+                assert_eq!(active(&f), 1, "a drain still sees the upload");
+                assert!(!f.stored(&key), "the variant waits for its release");
+                release.notify_one();
+                for _ in 0..200 {
+                    if active(&f) == 0 {
+                        break;
+                    }
+                    f.rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+                }
+                assert_eq!(active(&f), 0, "the lease ends with the build");
+                assert!(
+                    f.stored(&key),
+                    "the variant is stored before the lease ends"
+                );
+            }
+
+            /// A missing variant writes nothing when it can't or needn't be built:
+            /// 404 without an image original or when the original can't be built
+            /// from (over `max_image_bytes` or 25 megapixels), the original when it
+            /// already fits, and while every build slot is taken, 404 for
+            /// thumbnails and 503 with `Retry-After` for other variants.
+            #[test]
+            #[ignore = "requires Postgres and MinIO"]
+            fn missing_variant_is_not_built_when_unsafe_or_unneeded() {
+                let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+                let assert_read = |f: &Fixture, case: &str, variant: &str, want: StatusCode| {
+                    let (status, headers, body) = f.read("GET", variant);
+                    assert_eq!(status, want, "{case} {variant}: {body:?}");
+                    if want == StatusCode::OK {
+                        assert_eq!(headers["content-type"], "image/png", "{case} {variant}");
+                    }
+                    for ext in ["webp", "jpg"] {
+                        assert!(!f.stored(&f.thumb_key(ext)), "{case}: thumb {ext} written");
+                    }
+                    for name in ["emoji", "medium", "large"] {
+                        assert!(
+                            !f.stored(&format!("{}.{name}.webp", f.sha)),
+                            "{case}: {name} written"
+                        );
+                    }
+                };
+                let all_thumbs = |f: &Fixture, case: &str, want: StatusCode| {
+                    assert_read(f, case, "thumb.webp", want);
+                    assert_read(f, case, "thumb.jpg", want);
+                };
+
+                // Not an image: a text blob under its own hash.
+                let text = format!("not an image {}", uuid::Uuid::new_v4()).into_bytes();
+                let f = Fixture::new(|_| {}).with_blob(&text, "txt", "text/plain");
+                all_thumbs(&f, "non-image", StatusCode::NOT_FOUND);
+
+                // Original missing: sidecar still says image.
+                let f = Fixture::new(|_| {});
+                f.rt.block_on(f.state.media_storage.delete(&format!("{}.png", f.sha)))
+                    .expect("delete original");
+                all_thumbs(&f, "missing original", StatusCode::NOT_FOUND);
+
+                // Original over the size cap.
+                let f = Fixture::new(|c| c.media.max_image_bytes = PNG.len() as u64 - 1);
+                all_thumbs(&f, "oversize", StatusCode::NOT_FOUND);
+
+                // Original over the 25 MP pixel cap, within the byte cap.
+                let f =
+                    Fixture::new(|_| {}).with_blob(&blank_png(5_001, 5_000), "png", "image/png");
+                all_thumbs(&f, "over 25 MP", StatusCode::NOT_FOUND);
+                assert_read(&f, "over 25 MP", "emoji.webp", StatusCode::NOT_FOUND);
+
+                // A small original already fits emoji, medium and large.
+                let f = Fixture::new(|_| {});
+                for variant in ["emoji.webp", "medium.webp", "large.webp"] {
+                    assert_read(&f, "fits", variant, StatusCode::OK);
+                }
+
+                // No free build slot, then a free one.
+                let f = Fixture::new(|_| {}).with_blob(&blank_png(300, 300), "png", "image/png");
+                let held: Vec<_> = std::iter::from_fn(|| {
+                    buzz_media::variant_build::VARIANT_BUILDS.try_acquire().ok()
+                })
+                .collect();
+                assert!(!held.is_empty(), "fixture must hold a build slot");
+                all_thumbs(&f, "busy", StatusCode::NOT_FOUND);
+                assert_read(&f, "busy", "emoji.webp", StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(f.read("GET", "emoji.webp").1["retry-after"], "1");
+                drop(held);
+                for variant in ["thumb.webp", "emoji.webp"] {
+                    let (status, headers, _) = f.read("GET", variant);
+                    assert_eq!(status, StatusCode::OK, "{variant} after release");
+                    assert_eq!(headers["content-type"], "image/webp", "{variant}");
+                }
             }
         }
     }

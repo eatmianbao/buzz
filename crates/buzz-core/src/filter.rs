@@ -7,6 +7,22 @@ use nostr::Filter;
 use crate::channel::LEGACY_CHANNEL_TYPES;
 use crate::event::StoredEvent;
 
+/// Whether `tag` attributes a workflow message to its owner instead of
+/// mentioning them: `["p", <owner>, "", "owner"]` on an event marked
+/// `["buzz:workflow", "true"]`. The relay names the owner that way so clients
+/// can show who owns the message, and adds a plain `p` tag when the workflow
+/// does mention its owner. `#p` matching, the mention index and other mention
+/// consumers skip the attribution. The workflow marker keeps the rule off
+/// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
+/// who marks a tag only withholds a mention they could have left out.
+pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
+    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
+        && event
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+}
+
 /// Returns `true` if the event matches any of the provided NIP-01 filters.
 pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
     filters.iter().any(|f| filter_match_one(f, event))
@@ -22,15 +38,18 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 /// bypasses the filter-level `#p` gate (e.g. a kindless `ids:[…]` lookup of
 /// a known event id) still cannot read another user's private event.
 pub fn reader_authorized_for_event(event: &nostr::Event, reader_pubkey_hex: &str) -> bool {
-    let kind = crate::kind::event_kind_u32(event);
-    if !crate::kind::RESULT_GATED_KINDS.contains(&kind) {
-        return true;
-    }
     let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
-    event
-        .tags
-        .filter(nostr::TagKind::SingleLetter(p))
-        .any(|t| t.content() == Some(reader_pubkey_hex))
+    reader_authorized_for_kind(event.kind.as_u16(), || {
+        event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(p))
+            .any(|t| t.content() == Some(reader_pubkey_hex))
+    })
+}
+
+/// Apply the same visibility gate to a signed event or its stored metadata.
+pub fn reader_authorized_for_kind(kind: u16, has_reader_tag: impl FnOnce() -> bool) -> bool {
+    !crate::kind::RESULT_GATED_KINDS.contains(&u32::from(kind)) || has_reader_tag()
 }
 
 /// The membership notice kinds (44100 added, 44101 removed). Only the relay
@@ -130,29 +149,44 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     }
 
     for (tag_key, tag_values) in f.generic_tags.iter() {
-        let tag_key_str = tag_key.to_string();
+        let tag_key_str = tag_key.as_str();
         if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
             continue;
         }
-        let has_match = tag_values.iter().any(|filter_val| {
-            ev.event
-                .tags
-                .iter()
-                .filter(|t| t.kind().to_string() == tag_key_str)
-                .filter_map(|t| t.content())
-                .any(|event_val| event_val == filter_val.as_str())
-        });
+        // An empty value set matches nothing, so skip the tag walk.
+        if tag_values.is_empty() {
+            return false;
+        }
+        // Walk the event's few tags once and look each value up in the
+        // filter's set: a live subscription can name thousands of channels.
+        // Compare the raw tag name: `tag_key` is a single letter, which
+        // `Tag::kind()` round-trips unchanged, and formatting it per tag
+        // costs more than the lookup.
+        let has_match = ev
+            .event
+            .tags
+            .iter()
+            .filter(|t| {
+                t.as_slice().first().map(String::as_str) == Some(tag_key_str)
+                    && !is_workflow_owner_attribution(&ev.event, t)
+            })
+            .filter_map(|t| t.content())
+            .any(|event_val| tag_values.contains(event_val));
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
         if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev.event.tags.iter().any(|t| t.kind().to_string() == "h");
+            let event_has_h_tags = ev
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
                     let ch_str = ch_id.to_string();
-                    if !tag_values.iter().any(|v| v.as_str() == ch_str) {
+                    if !tag_values.contains(&ch_str) {
                         return false;
                     }
                 } else {
@@ -170,12 +204,39 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     true
 }
 
+/// Resolves a requested result limit: `default` when absent, otherwise the
+/// request saturated to `max`. `Some(0)` stays `0` (NIP-01 "no results").
+///
+/// Saturates before narrowing, so a huge `usize` limit cannot wrap to `0`
+/// through `as u32` or turn negative through `as i64`.
+pub fn clamp_limit(limit: Option<usize>, default: u32, max: u32) -> u32 {
+    limit.map_or(default, |l| u32::try_from(l).unwrap_or(u32::MAX).min(max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_helpers::{make_event_with_keys, make_stored_event};
     use chrono::Utc;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+    #[test]
+    fn clamp_limit_table() {
+        let cases: &[(Option<usize>, u32, u32, u32)] = &[
+            (None, 20, 100, 20),
+            (Some(0), 20, 100, 0),
+            (Some(7), 20, 100, 7),
+            (Some(100), 20, 100, 100),
+            (Some(101), 20, 100, 100),
+            (Some(u32::MAX as usize), 20, 100, 100),
+            (Some(u32::MAX as usize + 1), 20, 100, 100),
+            (Some(usize::MAX), 20, 100, 100),
+            (Some(usize::MAX), 1000, u32::MAX, u32::MAX),
+        ];
+        for &(limit, default, max, want) in cases {
+            assert_eq!(clamp_limit(limit, default, max), want, "{limit:?}");
+        }
+    }
 
     fn stored_with_tag(tag: Tag) -> StoredEvent {
         let keys = Keys::generate();
@@ -184,6 +245,39 @@ mod tests {
             .sign_with_keys(&keys)
             .expect("sign");
         StoredEvent::with_received_at(event, Utc::now(), None, true)
+    }
+
+    #[test]
+    fn a_workflow_owner_attribution_does_not_match_p_filters() {
+        let owner = Keys::generate().public_key().to_hex();
+        let by_p: Filter = serde_json::from_value(serde_json::json!({"#p": [owner]})).unwrap();
+        let attribution: &[&str] = &["p", &owner, "", "owner"];
+        let workflow: &[&str] = &["buzz:workflow", "true"];
+        let mention: &[&str] = &["p", &owner];
+        // (tags, matches `#p: [owner]`)
+        let cases: [(&[&[&str]], bool); 4] = [
+            (&[attribution, workflow], false),
+            (&[attribution, workflow, mention], true),
+            // Without the workflow marker the fourth field is something
+            // else, such as a NIP-29 roster role, and the tag still matches.
+            (&[attribution], true),
+            (&[mention], true),
+        ];
+        for (tags, matches) in cases {
+            let event = EventBuilder::new(Kind::Custom(9), "run")
+                .tags(
+                    tags.iter()
+                        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+                )
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            let stored = StoredEvent::with_received_at(event, Utc::now(), None, true);
+            assert_eq!(
+                filters_match(std::slice::from_ref(&by_p), &stored),
+                matches,
+                "{tags:?}"
+            );
+        }
     }
 
     #[test]
@@ -344,6 +438,26 @@ mod tests {
         );
 
         assert!(filters_match(&[filter], &stored));
+    }
+
+    #[test]
+    fn h_tag_filter_at_the_channel_cap_matches_only_its_channels() {
+        let channel = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let filter = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            (1..=2048).map(channel),
+        );
+        let matches = |n| {
+            filters_match(
+                std::slice::from_ref(&filter),
+                &stored_with_tag(Tag::parse(["h", &channel(n)]).unwrap()),
+            )
+        };
+
+        assert!(matches(1));
+        assert!(matches(1024));
+        assert!(matches(2048));
+        assert!(!matches(4096));
     }
 
     #[test]

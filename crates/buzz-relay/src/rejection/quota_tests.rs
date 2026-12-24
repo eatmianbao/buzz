@@ -2,8 +2,8 @@
 //! disposable identities and expiring keys, never FLUSHDB or a shared identity.
 
 use super::*;
+use crate::settings::flags::Value;
 use axum::extract::ws::Message as WsMessage;
-use buzz_auth::{AuthService, RateLimitConfig};
 use buzz_pubsub::rate_limiter::RedisRateLimiter;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use nostr::{EventBuilder, Keys, Kind};
@@ -15,18 +15,17 @@ use crate::connection::tests::{authenticated_state, read_frame, test_conn_with_a
 async fn state_with_limits(messages: u64, agent_messages: u64, ws: u64) -> AppState {
     let url = std::env::var("BUZZ_TEST_REDIS_URL").expect("explicit isolated BUZZ_TEST_REDIS_URL");
     let mut state = (*crate::state::tests::test_state().await).clone();
-    let mut auth = state.auth.config().clone();
-    auth.rate_limits = RateLimitConfig {
-        human_messages_per_min: messages,
-        agent_standard_messages_per_min: agent_messages,
-        human_ws_events_per_sec: ws,
-        human_api_calls_per_min: 2,
-        ..RateLimitConfig::default()
-    };
-    state.auth = Arc::new(AuthService::new(auth));
-    state.redis_pool = deadpool_redis::Config::from_url(url)
-        .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-        .unwrap();
+    let int = |limit: u64| Value::Int(i64::try_from(limit).unwrap());
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([
+        (crate::settings::HUMAN_MESSAGES_PER_MIN.key, int(messages)),
+        (
+            crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN.key,
+            int(agent_messages),
+        ),
+        (crate::settings::HUMAN_WS_EVENTS_PER_SEC.key, int(ws)),
+        (crate::settings::HUMAN_API_CALLS_PER_MIN.key, int(2)),
+    ]));
+    state.redis_pool = buzz_pubsub::redis_connection(&url).unwrap();
     state.admission_rate_limiter = Arc::new(RedisRateLimiter::new(state.redis_pool.clone()));
     state
 }
@@ -57,10 +56,10 @@ fn pubkey(conn: &ConnectionState) -> nostr::PublicKey {
 
 async fn counter(state: &AppState, conn: &ConnectionState, bucket: LimitType) -> Option<u64> {
     let key = buzz_auth::rate_limit::rate_limit_key(&conn.tenant, &pubkey(conn), &bucket);
-    let mut redis = state.redis_pool.get().await.unwrap();
+    let mut redis = state.redis_pool.clone();
     redis::cmd("GET")
         .arg(key)
-        .query_async(&mut *redis)
+        .query_async(&mut redis)
         .await
         .unwrap()
 }
@@ -130,22 +129,30 @@ async fn ephemeral_events_leave_human_and_agent_message_budgets_untouched() {
         for stored_kind in [0, 1, 9, 19999, 30000, 40002] {
             let (conn, mut rx) = connection(agent);
             for kind in ephemeral_kinds {
-                assert!(enforce_ws_admission(&event(kind), &conn, &state).await);
+                assert!(enforce_ws_admission(&event(kind), &conn, &state)
+                    .await
+                    .is_ok());
             }
             assert_eq!(counter(&state, &conn, LimitType::Messages).await, None);
             assert_eq!(counter(&state, &conn, LimitType::WsEvents).await, Some(5));
             for expected in 1..=limit {
-                assert!(enforce_ws_admission(&event(stored_kind), &conn, &state).await);
+                assert!(enforce_ws_admission(&event(stored_kind), &conn, &state)
+                    .await
+                    .is_ok());
                 assert_eq!(
                     counter(&state, &conn, LimitType::Messages).await,
                     Some(expected)
                 );
             }
             let rejected = event(stored_kind);
-            assert!(!enforce_ws_admission(&rejected, &conn, &state).await);
+            assert!(enforce_ws_admission(&rejected, &conn, &state)
+                .await
+                .is_err());
             assert_quota_frame(&read_frame(&mut rx), &rejected, 60);
             for kind in ephemeral_kinds {
-                assert!(enforce_ws_admission(&event(kind), &conn, &state).await);
+                assert!(enforce_ws_admission(&event(kind), &conn, &state)
+                    .await
+                    .is_ok());
             }
             assert_eq!(
                 counter(&state, &conn, LimitType::Messages).await,
@@ -173,11 +180,11 @@ async fn ws_flood_budget_is_shared_by_ephemeral_stored_req_and_count() {
         req.clone(),
         count.clone(),
     ] {
-        assert!(enforce_ws_admission(&msg, &conn, &state).await);
+        assert!(enforce_ws_admission(&msg, &conn, &state).await.is_ok());
     }
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, Some(1));
     for msg in [event(24200), event(9), req, count] {
-        assert!(!enforce_ws_admission(&msg, &conn, &state).await);
+        assert!(enforce_ws_admission(&msg, &conn, &state).await.is_err());
         assert_quota_frame(&read_frame(&mut rx), &msg, 5);
     }
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, Some(1));
@@ -223,7 +230,7 @@ async fn ephemeral_and_http_admission_still_fail_closed_when_redis_is_unavailabl
     let _guard = metrics::set_default_local_recorder(&recorder);
     let (conn, mut rx) = connection(false);
     let msg = event(20002);
-    assert!(!enforce_ws_admission(&msg, &conn, &state).await);
+    assert!(enforce_ws_admission(&msg, &conn, &state).await.is_err());
     let ClientMessage::Event(event) = msg else {
         unreachable!()
     };
@@ -247,4 +254,60 @@ async fn ephemeral_and_http_admission_still_fail_closed_when_redis_is_unavailabl
         "rate-limited: shared admission unavailable"
     );
     assert_metric(&recorder, "http", "unavailable", "api_calls", 1);
+}
+
+#[tokio::test]
+#[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
+async fn an_agent_rate_tier_sets_its_message_limit_and_humans_ignore_it() {
+    use crate::admission::agent_tier::{self, AgentTier};
+
+    let mut state = state_with_limits(2, 3, 100).await;
+    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([
+        (crate::settings::HUMAN_MESSAGES_PER_MIN.key, Value::Int(2)),
+        (
+            crate::settings::AGENT_STANDARD_MESSAGES_PER_MIN.key,
+            Value::Int(3),
+        ),
+        (
+            crate::settings::AGENT_ELEVATED_MESSAGES_PER_MIN.key,
+            Value::Int(4),
+        ),
+        (
+            crate::settings::AGENT_PLATFORM_MESSAGES_PER_MIN.key,
+            Value::Int(5),
+        ),
+        (
+            crate::settings::HUMAN_WS_EVENTS_PER_SEC.key,
+            Value::Int(100),
+        ),
+        (crate::settings::HUMAN_API_CALLS_PER_MIN.key, Value::Int(2)),
+    ]));
+
+    // The limit each identity gets: standard agent, raised agents, and a human
+    // whose pubkey has a stored tier.
+    for (agent, tier, limit) in [
+        (true, AgentTier::Standard, 3),
+        (true, AgentTier::Elevated, 4),
+        (true, AgentTier::Platform, 5),
+        (false, AgentTier::Platform, 2),
+    ] {
+        let (conn, mut rx) = connection(agent);
+        agent_tier::set(&state.redis_pool, &pubkey(&conn), tier)
+            .await
+            .unwrap();
+        for _ in 0..limit {
+            assert!(enforce_ws_admission(&event(9), &conn, &state).await.is_ok());
+        }
+        let rejected = event(9);
+        assert!(
+            enforce_ws_admission(&rejected, &conn, &state)
+                .await
+                .is_err(),
+            "{tier:?} agent={agent} admitted more than {limit}"
+        );
+        assert_quota_frame(&read_frame(&mut rx), &rejected, 60);
+        agent_tier::set(&state.redis_pool, &pubkey(&conn), AgentTier::Standard)
+            .await
+            .unwrap();
+    }
 }

@@ -19,11 +19,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::{json, Value};
 
 // A fixed P-256 test key (PKCS#8 PEM) and its public JWK coordinates.
-const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\n\
-WZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\n\
-zhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n\
------END PRIVATE KEY-----\n";
+const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
 const TEST_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
 const TEST_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
 const TEST_KID: &str = "test-key-1";
@@ -46,11 +42,7 @@ fn test_jwks_contract() -> crate::nip_fi::jwks::JwksSourceContract {
 
 // A second, independent P-256 key: issuer B's real signing key, used to prove
 // that a token signed by B and claiming `iss=A` cannot mint an A identity.
-const TEST_EC_PKCS8_PEM_B: &str = "-----BEGIN PRIVATE KEY-----\n\
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKcmDf3+zDWyC96/X\n\
-Gv8aYK552uF5aE6nXKzxAfl4fSWhRANCAATf0ccbp1c4mMd6WvSuliv5ZAS8iIWL\n\
-Ne2tqOfFa0hRpa41DANab1/EuDGi7PtIo8xSYwkaoib1MAJlfLvRMjQA\n\
------END PRIVATE KEY-----\n";
+const TEST_EC_PKCS8_PEM_B: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKcmDf3+zDWyC96/X\nGv8aYK552uF5aE6nXKzxAfl4fSWhRANCAATf0ccbp1c4mMd6WvSuliv5ZAS8iIWL\nNe2tqOfFa0hRpa41DANab1/EuDGi7PtIo8xSYwkaoib1MAJlfLvRMjQA\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
 const TEST_JWK_X_B: &str = "39HHG6dXOJjHelr0rpYr-WQEvIiFizXtrajnxWtIUaU";
 const TEST_JWK_Y_B: &str = "rjUMA1pvX8S4MaLs-0ijzFJjCRqiJvUwAmV8u9EyNAA";
 
@@ -393,6 +385,48 @@ fn unclassifiable_subject_marker_denies() {
         verifier.verify_for_aud(&token, AUDIENCE).unwrap_err(),
         VerifierError::ClaimContractRejected
     );
+}
+
+#[test]
+fn actor_class_follows_token_class_owner_and_subject_class_only() {
+    // The class never reads profile evidence: a person with no public profile
+    // claims is a person, and a client subject is a client.
+    let dedicated = verifier_with(dedicated_policy(ISSUER));
+    let person = mint(Some("nip-fi+jwt"), TEST_KID, json!({ "sub": "u" }));
+    let owner = nostr::Keys::generate().public_key();
+    let agent = dedicated_token(AGENT_TYP, Some(json!(owner.to_hex())));
+    let oauth = verifier_with(access_token_policy_with(
+        SubjectClassContract::new(
+            "sub_type".to_owned(),
+            vec!["user".to_owned()],
+            vec!["client".to_owned()],
+            ClientSubjectPosture::AcceptNonColliding,
+        )
+        .unwrap(),
+    ));
+    let client = mint(
+        Some("at+jwt"),
+        TEST_KID,
+        json!({ "sub": "svc-1", "client_id": "app-1", "sub_type": "client" }),
+    );
+    for (verifier, token, class) in [
+        (&dedicated, person, ActorClass::Person),
+        (&dedicated, agent, ActorClass::Agent),
+        (
+            &oauth,
+            mint(Some("at+jwt"), TEST_KID, resource_owner_claims()),
+            ActorClass::Person,
+        ),
+        (&oauth, client, ActorClass::Client),
+    ] {
+        let verified = verifier.verify_for_aud(&token, AUDIENCE).unwrap();
+        assert_eq!(verified.actor_class(), class);
+        assert_eq!(
+            verified.profile_assertion().is_some(),
+            class != ActorClass::Client,
+            "{class:?}"
+        );
+    }
 }
 
 #[test]
@@ -917,6 +951,29 @@ fn fractional_iat_and_exp_within_bounds_verify() {
         json!({ "sub": "u", "iat": iat, "exp": exp }),
     );
     assert!(verifier.verify_for_aud(&token, AUDIENCE).is_ok());
+}
+
+#[test]
+fn signed_fractional_iat_reaches_the_cutoff_predicate_exactly() {
+    let verifier = verifier_with(dedicated_policy(ISSUER));
+    let c = now() - 10;
+    let mint_at = |iat: f64| {
+        let token = mint(
+            Some("nip-fi+jwt"),
+            TEST_KID,
+            json!({ "sub": "u", "iat": iat, "exp": now() as f64 + 600.0 }),
+        );
+        verifier.verify_for_aud(&token, AUDIENCE).expect("verifies")
+    };
+    let scope = crate::nip_fi::DenyScope::IssuedThrough(c);
+    let at_c = mint_at(c as f64);
+    let after_c = mint_at(c as f64 + 0.5);
+    assert_eq!(after_c.issued_at().timestamp_subsec_millis(), 500);
+    assert!(scope.covers(at_c.issued_at()), "iat == C is revoked");
+    assert!(
+        !scope.covers(after_c.issued_at()),
+        "iat == C + 0.5 is fresh"
+    );
 }
 
 #[test]
@@ -2122,4 +2179,45 @@ fn community_binding_rejects_empty_parts() {
         CommunityBinding::new(AUDIENCE.to_owned(), [String::new()]).unwrap_err(),
         CommunityBindingError::EmptyIssuers
     );
+}
+
+#[test]
+fn public_profile_is_output_only_and_malformed_claims_do_not_deny() {
+    // FI-TRACE-PUBLIC-PROFILE-MALFORMED and FI-TRACE-PUBLIC-PROFILE-SCOPE.
+    let verifier = verifier_with(dedicated_policy(ISSUER));
+    let community = CommunityBinding::new(AUDIENCE.into(), vec![ISSUER.into()]).unwrap();
+    for profile in [
+        json!(null),
+        json!("Alice"),
+        json!({"display_name":"Alice"}),
+        json!({"display_name":"Alice","username":"Alice"}),
+        json!({"display_name":"Alice","username":"alice","email":"private"}),
+    ] {
+        let token = mint(
+            Some("nip-fi+jwt"),
+            TEST_KID,
+            json!({"sub":"user", "nostr_public_profile": profile}),
+        );
+        let verified = verifier.verify(&token, &community).unwrap();
+        assert!(verified.profile_assertion().unwrap().profile.is_none());
+        assert!(verified.capabilities().is_empty());
+    }
+    let token = mint(
+        Some("nip-fi+jwt"),
+        TEST_KID,
+        json!({"sub":"user", "nostr_public_profile":{"display_name":"Alice","username":"alice"}}),
+    );
+    let verified = verifier.verify(&token, &community).unwrap();
+    assert_eq!(
+        verified
+            .profile_assertion()
+            .unwrap()
+            .profile
+            .as_ref()
+            .unwrap()
+            .display_name,
+        "Alice"
+    );
+    assert!(verified.capabilities().is_empty());
+    assert!(!format!("{verified:?}").contains("Alice"));
 }

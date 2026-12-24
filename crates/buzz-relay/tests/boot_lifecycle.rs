@@ -1,3 +1,6 @@
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::{
     collections::BTreeMap,
     io::{Read as _, Write as _},
@@ -13,6 +16,15 @@ use serde_json::Value;
 use buzz_relay::lifecycle::StartupPhase;
 use buzz_relay::startup_steps;
 use buzz_relay::state::REDIS_BOOTSTRAP_FAILURE;
+
+#[path = "boot_lifecycle/nip_fi_harness.rs"]
+mod nip_fi_harness;
+
+#[path = "boot_lifecycle/nip_fi_nostr.rs"]
+mod nip_fi_nostr_postgres_tests;
+
+#[path = "boot_lifecycle/nip_fi_jwt_baseline.rs"]
+mod nip_fi_jwt_baseline_postgres_tests;
 
 const VALID_RELAY_PRIVATE_KEY: &str =
     "0000000000000000000000000000000000000000000000000000000000000001";
@@ -37,7 +49,9 @@ impl RelayProcess {
     fn spawn(environment: &[(&str, &str)]) -> Self {
         let scratch_dir =
             std::env::temp_dir().join(format!("buzz-boot-lifecycle-{}", uuid::Uuid::new_v4()));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzz-relay"));
+        let binary = std::env::var_os("NEXTEST_BIN_EXE_buzz_relay")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_buzz-relay").into());
+        let mut command = Command::new(binary);
         command
             .env_clear()
             .env("RUST_BACKTRACE", "0")
@@ -82,6 +96,11 @@ impl RelayProcess {
             }
             thread::sleep(Duration::from_millis(10));
         };
+        self.collect(status)
+    }
+
+    /// The captured output of a child that has already exited as `status`.
+    fn collect(&mut self, status: ExitStatus) -> Output {
         self.child.take();
         let output = Output {
             status,
@@ -106,7 +125,24 @@ impl Drop for RelayProcess {
     fn drop(&mut self) {
         if let Some(child) = self.child.as_mut() {
             let _ = child.kill();
-            let _ = child.wait();
+            let status = child.wait();
+            if thread::panicking() {
+                // An incomplete HTTP response can hide a child crash. Keep
+                // stderr private and never wait for an open pipe on unwind.
+                let overflow = self
+                    .stderr
+                    .take()
+                    .filter(|capture| capture.is_finished())
+                    .and_then(|capture| capture.join().ok())
+                    .map(|capture| {
+                        String::from_utf8_lossy(&capture.retained).contains("stack overflow")
+                    });
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "relay child {} at cleanup: {status:?}, stack overflow marker: {overflow:?}",
+                    child.id()
+                );
+            }
         }
         let _ = std::fs::remove_dir_all(&self.scratch_dir);
     }
@@ -166,22 +202,44 @@ fn wait_for_relay_metrics(process: &mut RelayProcess, port: u16) -> String {
 
 /// Polls the relay's own `/metrics` until `needle` appears, bounded by
 /// [`METRICS_SCRAPE_DEADLINE`]. A relay that exits first is a failure, not a
-/// timeout, so the panic names the real cause.
+/// timeout, so the panic names the real cause and carries the relay's output.
 fn wait_for_scraped_metric(process: &mut RelayProcess, port: u16, needle: &str) -> String {
+    wait_for_scraped_metrics(process, port, &[needle])
+}
+
+/// Waits for one scrape to contain every requested sample, bounded by
+/// [`METRICS_SCRAPE_DEADLINE`]. A scrape can overlap the sampler's sequential
+/// metric writes, so related series may appear in different responses.
+fn wait_for_scraped_metrics(process: &mut RelayProcess, port: u16, needles: &[&str]) -> String {
+    let requested = needles.join(", ");
+    let mut last_scrape = String::new();
+    let mut last_error: Option<String>;
     let deadline = Instant::now() + METRICS_SCRAPE_DEADLINE;
     loop {
-        assert!(
-            process.try_wait().is_none(),
-            "relay exited before exporting {needle}"
-        );
-        if let Ok(response) = scrape_metrics(port) {
-            if response.contains(needle) {
-                return response;
+        if let Some(status) = process.try_wait() {
+            let output = process.collect(status);
+            panic!(
+                "relay exited ({status}) before exporting {requested}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        match scrape_metrics(port) {
+            Ok(response) => {
+                if needles
+                    .iter()
+                    .all(|needle| response.lines().any(|line| line.starts_with(needle)))
+                {
+                    return response;
+                }
+                last_scrape = response;
+                last_error = None;
             }
+            Err(error) => last_error = Some(error.to_string()),
         }
         assert!(
             Instant::now() < deadline,
-            "relay did not export {needle} within {METRICS_SCRAPE_DEADLINE:?}"
+            "relay did not export {requested} within {METRICS_SCRAPE_DEADLINE:?}; last error: {last_error:?}; last scrape: {last_scrape}"
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -663,7 +721,7 @@ mod postgres_tests {
         }
     }
 
-    fn reserve_closed_port() -> u16 {
+    pub(super) fn reserve_closed_port() -> u16 {
         let reserved = TcpListener::bind(("127.0.0.1", 0)).expect("reserve port");
         let port = reserved.local_addr().expect("reserved address").port();
         drop(reserved);
@@ -689,7 +747,7 @@ mod postgres_tests {
     }
 
     /// Redis is required for pub/sub fan-out, presence, and typing, but nothing
-    /// in boot ever opened a command connection: `deadpool_redis` pools dial
+    /// in boot ever opened a command connection: the shared Redis connection dials
     /// lazily and `PubSubManager::new` only allocates channels, so "Redis
     /// pub/sub connected" was logged against a dead port. A relay could
     /// therefore boot with Redis unreachable, bind its health listener, and —
@@ -747,7 +805,7 @@ mod postgres_tests {
     }
 
     /// A peer that accepts the socket but withholds its Redis response exercises
-    /// the outer timeout around both lazy pool checkout and PING. Removing or
+    /// the outer timeout around connect, handshake, and PING. Removing or
     /// narrowing that timeout makes this test kill a still-running relay at the
     /// deadline instead of observing a startup failure.
     #[test]
@@ -817,10 +875,10 @@ mod postgres_tests {
     /// fires immediately, so the wait is bounded by
     /// [`METRICS_SCRAPE_DEADLINE`] and never a fixed sleep.
     ///
-    /// The completion-timestamp gauge is the needle because `sample` writes it
-    /// last, after the cache already serves the report: observing it proves the
-    /// whole cycle ran, with no window where the counters have landed but the
-    /// timestamp has not.
+    /// The sampler writes counters and histograms before the completion gauge,
+    /// but a concurrent `/metrics` scrape is not an atomic snapshot. Wait for
+    /// the actual timestamp, counter, and duration samples together so a scrape
+    /// that overlaps those sequential writes cannot report a false failure.
     #[test]
     #[ignore = "requires PostgreSQL"]
     fn startup_owns_the_dependency_sampler() {
@@ -842,10 +900,14 @@ mod postgres_tests {
             ("REDIS_URL", &redis_url),
             ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
         ]);
-        let scrape = wait_for_scraped_metric(
+        let scrape = wait_for_scraped_metrics(
             &mut process,
             metrics_port,
-            "buzz_readiness_dependency_sample_completed_timestamp_seconds",
+            &[
+                "buzz_readiness_dependency_sample_completed_timestamp_seconds ",
+                "buzz_readiness_dependency_checks_total{",
+                "buzz_readiness_check_duration_seconds_count{check=\"overall\"}",
+            ],
         );
         let output = process.terminate();
         let logs = format!(
@@ -855,14 +917,6 @@ mod postgres_tests {
         );
 
         assert!(
-            scrape.contains("buzz_readiness_dependency_checks_total{"),
-            "the same cycle must publish its per-dependency outcomes: {scrape}"
-        );
-        assert!(
-            scrape.contains("buzz_readiness_check_duration_seconds"),
-            "a completed evaluation must publish its latency too: {scrape}"
-        );
-        assert!(
             !scrape.contains("buzz_readiness_checks_total{"),
             "no readiness probe was sent, so the sampler alone produced this: {scrape}"
         );
@@ -870,6 +924,360 @@ mod postgres_tests {
             logs.contains("Health probe listener started"),
             "the sampler must be owned by a relay that finished booting: {logs}"
         );
+    }
+
+    /// A read replica that is down at boot must not block startup: the main
+    /// read pool is lazy and degrades to the writer, and the search pool must
+    /// be lazy too. An eager search-pool connect waits out sqlx's 30s acquire
+    /// timeout and then fails boot, so this relay would never turn ready
+    /// inside `CHILD_TIMEOUT`.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn unreachable_read_replica_does_not_block_boot() {
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("postgres lane provides DATABASE_URL for each test process");
+        let redis_url = std::env::var("REDIS_URL")
+            .expect("the postgres lane runs alongside Redis and exports REDIS_URL");
+        let read_database_url = format!(
+            "postgres://buzz:buzz@127.0.0.1:{}/buzz", // sadscan:disable np.postgres.1
+            reserve_closed_port()
+        );
+        let metrics_port_value = reserve_closed_port().to_string();
+        let health_port = reserve_closed_port();
+        let health_port_value = health_port.to_string();
+        let bind_addr = format!("127.0.0.1:{}", reserve_closed_port());
+
+        let mut process = RelayProcess::spawn(&[
+            ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
+            ("BUZZ_METRICS_PORT", &metrics_port_value),
+            ("BUZZ_HEALTH_PORT", &health_port_value),
+            ("BUZZ_BIND_ADDR", &bind_addr),
+            ("DATABASE_URL", &database_url),
+            ("READ_DATABASE_URL", &read_database_url),
+            ("REDIS_URL", &redis_url),
+            ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
+        ]);
+        let ready = wait_for_readiness(&mut process, health_port);
+        let output = process.terminate();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            ready.starts_with("HTTP/1.1 200"),
+            "a dead read replica must not block boot: {ready}: {logs}"
+        );
+        assert!(
+            logs.contains("Search service ready"),
+            "boot must have passed the search pool: {logs}"
+        );
+    }
+
+    /// A migrated database of its own, dropped with `WITH (FORCE)` when the
+    /// guard goes out of scope, including when the test panics. The relay under
+    /// test and the test's own sessions all use this database, so nothing a
+    /// test activates in it outlives the test.
+    struct ScratchDatabase {
+        admin_url: String,
+        name: String,
+        url: String,
+    }
+
+    impl ScratchDatabase {
+        fn migrated(runtime: &tokio::runtime::Runtime) -> Self {
+            use sqlx::Connection as _;
+            let admin_url = std::env::var("DATABASE_URL")
+                .expect("postgres lane provides DATABASE_URL for each test process");
+            let name = format!("boot_mentions_{}", uuid::Uuid::new_v4().simple());
+            // Replace only the database; query options such as `sslmode` stay.
+            let mut url = url::Url::parse(&admin_url).expect("database url");
+            url.set_path(&format!("/{name}"));
+            let url = String::from(url);
+            runtime.block_on(async {
+                let mut admin = sqlx::PgConnection::connect(&admin_url)
+                    .await
+                    .expect("connect admin database");
+                sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+                    .execute(&mut admin)
+                    .await
+                    .expect("create scratch database");
+                let _ = admin.close().await;
+            });
+            // The guard owns the database from here, so a failure below drops it.
+            let scratch = Self {
+                admin_url,
+                name,
+                url,
+            };
+            runtime.block_on(async {
+                let pool = sqlx::PgPool::connect(&scratch.url)
+                    .await
+                    .expect("connect scratch database");
+                buzz_db::migration::run_migrations(&pool)
+                    .await
+                    .expect("migrate scratch database");
+                pool.close().await;
+            });
+            scratch
+        }
+    }
+
+    impl Drop for ScratchDatabase {
+        fn drop(&mut self) {
+            use sqlx::Connection as _;
+            let (url, name) = (self.admin_url.clone(), self.name.clone());
+            let cleanup = thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| error.to_string())?
+                    .block_on(async {
+                        let mut connection = sqlx::PgConnection::connect(&url)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+                            "DROP DATABASE IF EXISTS {name} WITH (FORCE)"
+                        )))
+                        .execute(&mut connection)
+                        .await;
+                        let _ = connection.close().await;
+                        result.map(drop).map_err(|error| error.to_string())
+                    })
+            })
+            .join();
+            match cleanup {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("warning: failed to drop scratch database: {error}"),
+                Err(_) => eprintln!("warning: scratch database cleanup thread panicked"),
+            }
+        }
+    }
+
+    fn database_exists(runtime: &tokio::runtime::Runtime, name: &str) -> bool {
+        use sqlx::Connection as _;
+        let admin_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        runtime.block_on(async {
+            let mut admin = sqlx::PgConnection::connect(&admin_url)
+                .await
+                .expect("connect admin database");
+            let found: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)")
+                    .bind(name)
+                    .fetch_one(&mut admin)
+                    .await
+                    .expect("look up the database");
+            let _ = admin.close().await;
+            found
+        })
+    }
+
+    /// The scratch database is dropped when a test panics before its end.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn a_scratch_database_is_dropped_after_an_early_panic() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let name = std::sync::Mutex::new(String::new());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let scratch = ScratchDatabase::migrated(&runtime);
+            *name.lock().expect("name") = scratch.name.clone();
+            panic!("a test that fails before its cleanup");
+        }));
+        assert!(outcome.is_err(), "the closure panicked");
+        let name = name.into_inner().expect("name");
+        assert!(!name.is_empty(), "the database was created");
+        assert!(!database_exists(&runtime, &name), "{name} was dropped");
+    }
+
+    /// With `BUZZ_USER_MENTIONS_INDEX` on, activation waits behind a removal
+    /// transaction that holds the marker table, and the relay must still come
+    /// up: it turns ready while activation is blocked and the marker is unset.
+    /// Releasing the removal lets activation commit and the worker drain the
+    /// queue. This runs the real `run_relay_main`, so an activation awaited
+    /// on the startup path (the chart's startup probe would kill the pod)
+    /// fails it at the readiness check.
+    #[test]
+    #[ignore = "requires PostgreSQL"]
+    fn user_mentions_activation_behind_a_removal_does_not_block_relay_startup() {
+        use sqlx::Connection as _;
+
+        let redis_url = std::env::var("REDIS_URL")
+            .expect("the postgres lane runs alongside Redis and exports REDIS_URL");
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let scratch = ScratchDatabase::migrated(&runtime);
+
+        // A removal in flight: it holds ROW SHARE on the marker table.
+        let (mut holder, holder_backend) = runtime.block_on(async {
+            let mut holder = sqlx::PgConnection::connect(&scratch.url)
+                .await
+                .expect("connect holder");
+            sqlx::query("BEGIN")
+                .execute(&mut holder)
+                .await
+                .expect("begin");
+            sqlx::query("LOCK TABLE user_mentions_activation IN ROW SHARE MODE")
+                .execute(&mut holder)
+                .await
+                .expect("lock");
+            let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut holder)
+                .await
+                .expect("pid");
+            (holder, backend)
+        });
+
+        let metrics_port = reserve_closed_port().to_string();
+        let health_port = reserve_closed_port();
+        let health_port_value = health_port.to_string();
+        let bind_addr = format!("127.0.0.1:{}", reserve_closed_port());
+        let mut process = RelayProcess::spawn(&[
+            ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
+            ("BUZZ_METRICS_PORT", &metrics_port),
+            ("BUZZ_HEALTH_PORT", &health_port_value),
+            ("BUZZ_BIND_ADDR", &bind_addr),
+            ("DATABASE_URL", &scratch.url),
+            ("REDIS_URL", &redis_url),
+            ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
+            ("BUZZ_USER_MENTIONS_INDEX", "true"),
+        ]);
+        let ready = wait_for_readiness(&mut process, health_port);
+        assert!(
+            ready.starts_with("HTTP/1.1 200"),
+            "the relay must turn ready while activation waits behind a removal: {ready}"
+        );
+
+        // Activation is running and blocked on the removal; the marker is unset.
+        let db = runtime.block_on(async {
+            sqlx::PgPool::connect(&scratch.url)
+                .await
+                .expect("connect scratch database")
+        });
+        let blocked = |pool: &sqlx::PgPool| {
+            runtime.block_on(async {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM pg_stat_activity \
+                     WHERE query LIKE 'LOCK TABLE user_mentions_activation IN EXCLUSIVE%' \
+                       AND $1 = ANY(pg_blocking_pids(pid))",
+                )
+                .bind(holder_backend)
+                .fetch_one(pool)
+                .await
+                .expect("blocking pids")
+            })
+        };
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        while blocked(&db) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "activation never started behind the removal"
+            );
+            assert!(process.try_wait().is_none(), "the relay exited");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let marked = |pool: &sqlx::PgPool| -> bool {
+            runtime.block_on(async {
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user_mentions_activation)")
+                    .fetch_one(pool)
+                    .await
+                    .expect("marker")
+            })
+        };
+        assert!(!marked(&db), "the marker waits for the removal");
+
+        // The removal ends: activation commits and the worker drains the queue.
+        runtime.block_on(async {
+            sqlx::query("COMMIT")
+                .execute(&mut holder)
+                .await
+                .expect("commit");
+        });
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        while !marked(&db) {
+            assert!(Instant::now() < deadline, "activation never committed");
+            assert!(process.try_wait().is_none(), "the relay exited");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let rows = runtime.block_on(async {
+            let community = uuid::Uuid::new_v4();
+            sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+                .bind(community)
+                .bind(format!("boot-{}.example", community.simple()))
+                .execute(&db)
+                .await
+                .expect("community");
+            let writer = buzz_db::Db::from_pool(db.clone());
+            let author = nostr::Keys::generate();
+            let who = nostr::Keys::generate();
+            let list = nostr::EventBuilder::new(nostr::Kind::ContactList, "")
+                .tags([nostr::Tag::parse(["p", who.public_key().to_hex().as_str()]).expect("tag")])
+                .sign_with_keys(&author)
+                .expect("event");
+            writer
+                .replace_addressable_event(
+                    buzz_db::Scope::Home(buzz_core::CommunityId::from_uuid(community)),
+                    &list,
+                )
+                .await
+                .expect("a write after activation");
+            for _ in 0..300 {
+                let rows: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM user_mentions WHERE community_id = $1",
+                )
+                .bind(community)
+                .fetch_one(&db)
+                .await
+                .expect("count");
+                if rows == 1 {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            0
+        });
+        let output = process.terminate();
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            rows, 1,
+            "the worker drains the queue once activated: {logs}"
+        );
+    }
+
+    /// Polls `/_readiness` until it answers 200, the relay exits, or
+    /// `CHILD_TIMEOUT` passes, and returns the last response.
+    pub(super) fn wait_for_readiness(process: &mut RelayProcess, health_port: u16) -> String {
+        wait_for_readiness_with_timeout(process, health_port, CHILD_TIMEOUT)
+    }
+
+    pub(super) fn wait_for_readiness_with_timeout(
+        process: &mut RelayProcess,
+        health_port: u16,
+        timeout: Duration,
+    ) -> String {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if process.try_wait().is_some() {
+                return "relay exited before turning ready".to_string();
+            }
+            let response = TcpStream::connect(("127.0.0.1", health_port))
+                .and_then(|mut stream| {
+                    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+                    stream.write_all(
+                        b"GET /_readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )?;
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response)?;
+                    Ok(response)
+                })
+                .unwrap_or_default();
+            if response.starts_with("HTTP/1.1 200") || Instant::now() >= deadline {
+                return response;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     const NIP_FI_ISSUERS: &str = r#"[{
@@ -1016,29 +1424,7 @@ mod postgres_tests {
     fn database_source_snapshot_load_lets_readiness_turn_ready() {
         seed_bindings(1);
         let (mut process, health_port) = spawn_database_source(&[]);
-        let deadline = Instant::now() + CHILD_TIMEOUT;
-        let ready = loop {
-            assert!(
-                process.try_wait().is_none(),
-                "relay exited: {}",
-                String::from_utf8_lossy(&process.terminate().stdout)
-            );
-            let response = TcpStream::connect(("127.0.0.1", health_port))
-                .and_then(|mut stream| {
-                    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-                    stream.write_all(
-                        b"GET /_readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                    )?;
-                    let mut response = String::new();
-                    stream.read_to_string(&mut response)?;
-                    Ok(response)
-                })
-                .unwrap_or_default();
-            if response.starts_with("HTTP/1.1 200") || Instant::now() >= deadline {
-                break response;
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
+        let ready = wait_for_readiness(&mut process, health_port);
         let output = process.terminate();
         let logs = format!(
             "{}{}",

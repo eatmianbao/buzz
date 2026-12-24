@@ -1,7 +1,7 @@
 -- NIP-PL effective lease state and durable wake outbox. Every key is led by
 -- community_id: client-provided origin is confirmation only, never routing.
 CREATE TABLE push_leases (
-    community_id UUID NOT NULL REFERENCES communities(id),
+    community_id UUID NOT NULL,
     author BYTEA NOT NULL CHECK (length(author) = 32),
     installation_id TEXT NOT NULL CHECK (octet_length(installation_id) BETWEEN 1 AND 64),
     source_event_id BYTEA NOT NULL CHECK (length(source_event_id) = 32),
@@ -15,6 +15,8 @@ CREATE TABLE push_leases (
     subscriptions JSONB,
     expires_at BIGINT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    groups_generation BIGINT,
+    skip_aware_generation BIGINT,
     PRIMARY KEY (community_id, author, installation_id),
     UNIQUE (community_id, source_event_id),
     CHECK ((active AND endpoint_hash IS NOT NULL AND endpoint_grant IS NOT NULL AND max_class IS NOT NULL AND subscriptions IS NOT NULL)
