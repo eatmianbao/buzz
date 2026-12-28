@@ -5,3 +5,5 @@ allowBuilds:
   esbuild: true
 patchedDependencies:
   isomorphic-git: patches/isomorphic-git.patch
+overrides:
+  postcss-selector-parser@6.0.10: 6.1.6
